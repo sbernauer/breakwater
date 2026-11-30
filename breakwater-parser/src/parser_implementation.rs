@@ -16,7 +16,8 @@ pub enum ParserImplementation {
     /// The original parser restructured into smaller functions. Doesn't support binary-sync-pixels.
     Refactored,
 
-    /// Experimental SIMD parser. Doesn't support the binary commands.
+    /// Experimental SIMD parser. Doesn't support the binary commands, only recognizes commands at
+    /// the start of a line and may set a pixel for `PX` commands with invalid coordinates.
     Simd,
 }
 
