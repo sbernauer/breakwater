@@ -71,7 +71,7 @@ codegen-units = 1
 # panic = "abort" # You can enable this, but I prefer to get actual stack traces
 
 [patch.crates-io]
-# https://github.com/rayylee/libvnc-rs/pull/2: Update bindgen to 0.69
+# We need various bindgen upgrades, so it builds on newer clang versions
 # Also https://github.com/sbernauer/libvnc-rs/commit/2bf903ad64c7e33554b011eb05f96c11eadb8821 to get breakwater to build on NixOS
 vncserver = { git = 'https://github.com/sbernauer/libvnc-rs.git' }
 
