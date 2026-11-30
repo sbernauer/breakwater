@@ -334,8 +334,8 @@ fn parse_lines<S: Simd, FB: FrameBuffer, const WITH_OFFSET: bool>(
                 line_len.wrapping_sub(len) & !2 == 0
             };
             if len != 0 && rgb_or_rgba {
-                // The alpha byte of `rgb` is always zero
-                fb.set(x as usize, y as usize, rgb, current_ts);
+                // The alpha byte of `rgb` is always zero, the pixel has to be opaque
+                fb.set(x as usize, y as usize, rgb | 0xff00_0000, current_ts);
             } else {
                 std::hint::cold_path();
                 if len != 0 && line_len + 4 == len {
@@ -344,7 +344,7 @@ fn parse_lines<S: Simd, FB: FrameBuffer, const WITH_OFFSET: bool>(
                     fb.set(
                         x as usize,
                         y as usize,
-                        (rgb & 0xff) * 0x0001_0101,
+                        ((rgb & 0xff) * 0x0001_0101) | 0xff00_0000,
                         current_ts,
                     );
                 } else {
@@ -468,7 +468,12 @@ fn parse_px_slow_path<FB: FrameBuffer>(
         (Some(&[high, low]), None) => {
             if let (Some(high), Some(low)) = (hex_digit(high), hex_digit(low)) {
                 let gray = (high << 4) | low;
-                fb.set(x + x_offset, y + y_offset, gray * 0x01_0101, ts);
+                fb.set(
+                    x + x_offset,
+                    y + y_offset,
+                    (gray * 0x01_0101) | 0xff00_0000,
+                    ts,
+                );
             }
         }
         #[cfg(feature = "alpha")]
@@ -522,7 +527,7 @@ fn blend_pixel<FB: FrameBuffer>(fb: &FB, x: usize, y: usize, rgba: u32, ts: FB::
         let new = (rgba >> shift) & 0xff;
         ((current * alpha_comp + new * alpha) / 0xff) << shift
     };
-    fb.set(x, y, blend(16) | blend(8) | blend(0), ts);
+    fb.set(x, y, blend(16) | blend(8) | blend(0) | 0xff00_0000, ts);
 }
 
 fn parse_coordinate(digits: &[u8]) -> Option<usize> {
@@ -843,10 +848,10 @@ mod tests {
         let fb = Arc::new(SimpleFrameBuffer::new(20, 20));
         SimdParser::new(fb.clone()).parse(&input, &mut vec![]);
 
-        assert_eq!(fb.get(1, 2), Some(0x00ff_ffff));
-        assert_eq!(fb.get(3, 4), Some(0x00cc_bbaa));
-        assert_eq!(fb.get(5, 16), Some(0x0012_1212));
-        assert_eq!(fb.get(7, 8), Some(0x00ab_abab));
+        assert_eq!(fb.get(1, 2), Some(0xffff_ffff));
+        assert_eq!(fb.get(3, 4), Some(0xffcc_bbaa));
+        assert_eq!(fb.get(5, 16), Some(0xff12_1212));
+        assert_eq!(fb.get(7, 8), Some(0xffab_abab));
     }
 
     #[test]
@@ -863,10 +868,10 @@ mod tests {
         let mut response = vec![];
         parser.parse(&input, &mut response);
 
-        assert_eq!(fb.get(0, 0), Some(0x00aa_aaaa));
-        assert_eq!(fb.get(3, 4), Some(0x0000_00ff));
-        assert_eq!(fb.get(1, 1), Some(0x0000_ff00));
-        assert_eq!(fb.get(5, 5), Some(0x00ff_0000));
+        assert_eq!(fb.get(0, 0), Some(0xffaa_aaaa));
+        assert_eq!(fb.get(3, 4), Some(0xff00_00ff));
+        assert_eq!(fb.get(1, 1), Some(0xff00_ff00));
+        assert_eq!(fb.get(5, 5), Some(0xffff_0000));
         assert_eq!(
             String::from_utf8_lossy(&response),
             "PX 1 1 ff0000\nPX 0 0 0000ff\n"
@@ -876,7 +881,7 @@ mod tests {
         let mut input = b"PX 1 1 123456\n".to_vec();
         input.extend([0; PARSER_LOOKAHEAD]);
         parser.parse(&input, &mut vec![]);
-        assert_eq!(fb.get(6, 6), Some(0x0056_3412));
+        assert_eq!(fb.get(6, 6), Some(0xff56_3412));
     }
 
     #[test]
@@ -894,7 +899,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&response), "PX 10 0 000000\n");
         // Where the misparsed y (`0\nPX` = 0, 10, 0, 8) would end up
         assert_eq!(fb.get(10, 1008), Some(0));
-        assert_eq!(fb.get(100, 3), Some(0x00ff_ffff));
+        assert_eq!(fb.get(100, 3), Some(0xffff_ffff));
     }
 
     #[rstest]

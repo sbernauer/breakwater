@@ -166,7 +166,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                             let rgba: u32 = simd_unhex(simd, unsafe { buffer.as_ptr().add(i - 7) });
 
-                            self.fb.set(x, y, rgba & 0x00ff_ffff, current_ts);
+                            self.fb.set(x, y, rgba | 0xff00_0000, current_ts);
                             continue;
                         }
 
@@ -178,7 +178,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                             let rgba: u32 = simd_unhex(simd, unsafe { buffer.as_ptr().add(i - 9) });
 
-                            self.fb.set(x, y, rgba & 0x00ff_ffff, current_ts);
+                            self.fb.set(x, y, rgba | 0xff00_0000, current_ts);
                             continue;
                         }
                         #[cfg(feature = "alpha")]
@@ -207,8 +207,12 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                             let blue: u32 =
                                 (((current >> 8) & 0xff) * alpha_comp + blue * alpha) / 0xff;
 
-                            self.fb
-                                .set(x, y, (red << 16) | (green << 8) | blue, current_ts);
+                            self.fb.set(
+                                x,
+                                y,
+                                (red << 16) | (green << 8) | blue | 0xff00_0000,
+                                current_ts,
+                            );
                             continue;
                         }
 
@@ -222,7 +226,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                             let rgba: u32 = (base << 16) | (base << 8) | base;
 
-                            self.fb.set(x, y, rgba, current_ts);
+                            self.fb.set(x, y, rgba | 0xff00_0000, current_ts);
 
                             continue;
                         }
@@ -259,7 +263,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                 // TODO: Support alpha channel (behind alpha feature flag)
                 self.fb
-                    .set(x as usize, y as usize, rgba & 0x00ff_ffff, current_ts);
+                    .set(x as usize, y as usize, rgba | 0xff00_0000, current_ts);
                 //                 P   B   XX  YY  RGBA
                 last_byte_parsed = i + 1 + 2 + 2 + 4;
                 i += 10;
