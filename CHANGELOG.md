@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Add the experimental `simd` parser, select it with `--parser simd` ([#108]).
+  It parses shuffled commands up to 2.5x faster than `original` and needs ~20% fewer CPU cycles per byte in the server, but is slower for commands with 1-digit coordinates (as used with `OFFSET`).
+  It only recognizes commands at the start of a line and may set a pixel for `PX` commands with invalid coordinates.
+  It doesn't support the `binary-set-pixel` and `binary-sync-pixels` features, so breakwater refuses to start with these combinations.
+
+### Changed
+
+- Rewrite the canvas rendering of the `egui` sink: it now displays the canvas as an egui texture instead of using a custom renderer ([#106]).
+
 ## [0.23.0] - 2026-11-02
 
 ### Added
@@ -52,7 +63,9 @@ All notable changes to this project will be documented in this file.
 [#103]: https://github.com/sbernauer/breakwater/pull/103
 [#104]: https://github.com/sbernauer/breakwater/pull/104
 [#105]: https://github.com/sbernauer/breakwater/pull/105
+[#106]: https://github.com/sbernauer/breakwater/pull/106
 [#107]: https://github.com/sbernauer/breakwater/pull/107
+[#108]: https://github.com/sbernauer/breakwater/pull/108
 [#109]: https://github.com/sbernauer/breakwater/pull/109
 [#110]: https://github.com/sbernauer/breakwater/pull/110
 [#113]: https://github.com/sbernauer/breakwater/pull/113
