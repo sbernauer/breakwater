@@ -105,15 +105,12 @@ impl<FB: FrameBuffer> Parser for SimdParser<FB> {
 ///
 /// Commands are only recognized at the start of a line.
 #[simd]
-#[allow(clippy::too_many_lines)]
 fn parse_simd<S: Simd, FB: FrameBuffer>(
     simd: S,
     parser: &mut SimdParser<FB>,
     buffer: &[u8],
     response: &mut Vec<u8>,
 ) -> usize {
-    // As this is a potentially(?) expensive operation we only call it one in this parsing loop
-    // All the pixels likely where in the same TCP packets (+- 1/2 or so) it doesn't matter after all
     // Encode the timestamp exactly once here, not per pixel: it's constant for the whole parse
     // call, so computing it per write would just waste throughput on the hot path.
     let current_ts = parser.fb.current_ts();
@@ -242,7 +239,6 @@ fn parse_simd<S: Simd, FB: FrameBuffer>(
     parser.offsets = offsets.into();
 
     last_byte_parsed
-    // last_byte_parsed.saturating_sub(1)
 }
 
 /// Stage 2: Parses the lines ending at the `newline_offsets` (relative to `chunk_start`). The first
@@ -332,57 +328,6 @@ fn parse_lines<S: Simd, FB: FrameBuffer, const WITH_OFFSET: bool>(
                     );
                 }
             }
-            // if present {
-            //     // Separator between coordinates and color
-            //     if unsafe { *buffer.get_unchecked(i) } == b' ' {
-            //         i += 1;
-
-            //         // TODO: Determine what clients use more: RGB, RGBA or gg variant.
-            //         // If RGBA is used more often move the RGB code below the RGBA code
-
-            //         // Must be followed by 6 bytes RGB and newline or ...
-            //         if unsafe { *buffer.get_unchecked(i + 6) } == b'\n' {
-            //             last_byte_parsed = i + 6;
-            //             i += 7; // We can advance one byte more than normal as we use continue and therefore not get incremented at the end of the loop
-
-            //             let rgba: u32 = simd_unhex(unsafe { buffer.as_ptr().add(i - 7) });
-
-            //             self.fb.set(x, y, rgba & 0x00ff_ffff, current_ts);
-            //             continue;
-            //         }
-
-            //         // ... or must be followed by 8 bytes RGBA and newline
-            //         #[cfg(not(feature = "alpha"))]
-            //         if unsafe { *buffer.get_unchecked(i + 8) } == b'\n' {
-            //             last_byte_parsed = i + 8;
-            //             i += 9; // We can advance one byte more than normal - self.connection_y_offsetas we use continue and therefore not get incremented at the end of the loop
-
-            //             let rgba: u32 = simd_unhex(unsafe { buffer.as_ptr().add(i - 9) });
-
-            //             self.fb.set(x, y, rgba & 0x00ff_ffff, current_ts);
-            //             continue;
-            //         }
-            //     }
-
-            //     // End of command to read Pixel value
-            //     if unsafe { *buffer.get_unchecked(i) } == b'\n' {
-            //         last_byte_parsed = i;
-            //         i += 1;
-            //         if let Some(rgb) = self.fb.get(x, y) {
-            //             response.extend_from_slice(
-            //                 format!(
-            //                     "PX {} {} {:06x}\n",
-            //                     // We don't want to return the actual (absolute) coordinates, the client should also get the result offseted
-            //                     x,
-            //                     y,
-            //                     rgb.to_be() >> 8
-            //                 )
-            //                 .as_bytes(),
-            //             );
-            //         }
-            //         continue;
-            //     }
-            // }
         } else if current_command & 0x00ff_ffff_ffff_ffff == OFFSET_PATTERN {
             // `OFFSET ` contains no newline, so the line is at least that long
             if let Some(new_offsets) = parse_offset(simd, &buffer[start + 7..newline]) {
