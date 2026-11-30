@@ -4,12 +4,13 @@
 let
   # The ndi-sdk-sys crate needs NDI 6 (it references NDIlib_frame_type_source_change,
   # which only exists from v6 onwards; v5 only has status_change).
-  # Upstream re-published the tarball, so the hash pinned in nixpkgs is stale and we
-  # override it here.
+  # Upstream re-publishes the tarball under the same URL from time to time, so the hash pinned
+  # in nixpkgs is stale and we override it here. If nix-shell fails with a hash mismatch, put
+  # the new hash here.
   ndi = pkgs.ndi-6.overrideAttrs (old: {
     src = pkgs.fetchurl {
       url = "https://downloads.ndi.tv/SDK/NDI_SDK_Linux/Install_NDI_SDK_v6_Linux.tar.gz";
-      hash = "sha256-8DFPJFRG3vxIi2POtGiazxqWWu79ray3BXG7IWqMwYM=";
+      hash = "sha256-GwZsygdtPotJpfHcf793BllnJWgH48teo4fFdBdurOY=";
     };
   });
 in

@@ -6,6 +6,15 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Add the experimental `simd` parser, select it with `--parser simd` ([#108]).
+  It parses shuffled commands up to 2.5x faster than `original` and needs ~20% fewer CPU cycles per byte in the server, but is slower for commands with 1-digit coordinates (as used with `OFFSET`).
+  It only recognizes commands at the start of a line and may set a pixel for `PX` commands with invalid coordinates.
+  It doesn't support the `binary-set-pixel` and `binary-sync-pixels` features, so breakwater refuses to start with these combinations.
+
+## [0.23.0] - 2026-11-02
+
+### Added
+
 - BREAKING: Add `TimeTrackingFrameBuffer` behind `time-tracking` features ([#84]).
   As this feature is mutually exclusive with `alpha` and `binary-pixel-sync`, `--all-features` will now fail to compile.
   Please choose the required features explicitly instead.
@@ -14,6 +23,8 @@ All notable changes to this project will be documented in this file.
   Enable it with `--enable-sink web`, it listens on `[::]:8080` unless told otherwise.
   The new `web` feature is enabled by default.
 - Support arbitrary strings as `--advertised-endpoint` ([#105]).
+- Add the CLI argument `--parser` to select the parser implementation: `original` (default) or `refactored` ([#109]).
+  `refactored` doesn't support the `binary-sync-pixels` feature, so breakwater refuses to start with that combination.
 
 ### Changed
 
@@ -24,6 +35,12 @@ All notable changes to this project will be documented in this file.
   Both defaults are needed, as libvncserver binds a dedicated socket per IP version.
 - Improve derivation of the advertised endpoints from the `--listener-address`es ([#105]).
 - We now only allow 3 HELP calls per connection. Previously, it was 3 HELP calls per read from the socket ([#107]).
+- The `original` and `refactored` parsers detect the SIMD instruction set of the CPU (SSE2, SSE4.2, AVX2 or AVX-512) at runtime ([#110]).
+  This speeds up the release binaries and the Docker image, which are built without `-C target-cpu=native`.
+  Also the parsing of hexadecimal colors needs fewer instructions.
+- breakwater now builds on stable Rust (1.99.1), nightly is no longer needed ([#113]).
+- `cargo build` no longer passes `-C target-cpu=native`, so a self-compiled binary runs on every CPU of its target ([#114]).
+  Since the parsers detect the SIMD instruction set at runtime ([#110]), it made no measurable performance difference anymore.
 
 ### Fixed
 
@@ -43,6 +60,11 @@ All notable changes to this project will be documented in this file.
 [#104]: https://github.com/sbernauer/breakwater/pull/104
 [#105]: https://github.com/sbernauer/breakwater/pull/105
 [#107]: https://github.com/sbernauer/breakwater/pull/107
+[#108]: https://github.com/sbernauer/breakwater/pull/108
+[#109]: https://github.com/sbernauer/breakwater/pull/109
+[#110]: https://github.com/sbernauer/breakwater/pull/110
+[#113]: https://github.com/sbernauer/breakwater/pull/113
+[#114]: https://github.com/sbernauer/breakwater/pull/114
 
 ## [0.22.0] - 2026-06-20
 

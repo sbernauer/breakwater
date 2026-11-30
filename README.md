@@ -34,7 +34,8 @@ Note: This command needs to be enabled using the `binary-sync-pixels` feature
 
 The easiest way is to continue with the provided [Ready to use Docker setup](#run-in-docker-container) below.
 
-If you prefer the manual way (the best performance - as e.g. can use native SIMD instructions) you need to have [Rust installed](https://www.rust-lang.org/tools/install).
+If you prefer the manual way you need to have [Rust installed](https://www.rust-lang.org/tools/install).
+The performance should be the same as with the Docker image or the release binaries, as breakwater detects the SIMD instructions your CPU supports at runtime.
 
 ## Running on desktop
 
@@ -102,6 +103,8 @@ Options:
           Listen address the Prometheus exporter should listen on [default: [::]:9100]
       --shared-memory-name <SHARED_MEMORY_NAME>
           Create (or use an existing) shared memory region for the framebuffer. This enables other applications to read and write Pixel values to the framebuffer or can be used to persist the canvas across restarts
+      --parser <PARSER>
+          The used parser implementation [default: original] [possible values: original, refactored, simd]
   -h, --help
           Print help (see more with '--help')
   -V, --version
@@ -110,10 +113,10 @@ Options:
 Network listener options:
   -l, --listener-address <LISTEN_ADDRESSES>
           Listen address to bind to (multiple can be specified). The default value will listen on all interfaces for IPv4 and IPv6 packets [default: [::]:1234]
-      --advertised-endpoint <ADVERTISED_ENDPOINTS>
+      --advertised-endpoint <HOST:PORT>
           Specify one or more pixelflut endpoints to display to spectators
       --network-buffer-size <NETWORK_BUFFER_SIZE>
-          The size in bytes of the network buffer used for each open TCP connection. Please use at least 64 KB (64_000 bytes) [default: 262144]
+          The size in bytes of the network buffer used for each open TCP connection. Use at least 64 KB (64_000 bytes) [default: 262144]
   -c, --connections-per-ip <CONNECTIONS_PER_IP>
           Allow only a certain number of connections per ip address
 
@@ -152,6 +155,10 @@ VNC sink options:
 web sink options:
       --web-listen-address <WEB_LISTEN_ADDRESSES>
           Web server listen address to bind to (multiple can be specified). The default value will listen on all interfaces for IPv4 and IPv6 packets [default: [::]:8080]
+      --web-frame-compression-level <FRAME_COMPRESSION_LEVEL>
+          The compression level to use to compress frames before sending them to the connected clients [default: 1]
+      --web-frame-compression-chunks <FRAME_COMPRESSION_CHUNKS>
+          The number of independently-compressed chunks a frame is split into before compression [default: 16]
       --web-chat-messages-per-minute <CHAT_MESSAGES_PER_MINUTE>
           Maximum number of chat messages a single IP address may send per minute in the WebUI [default: 10]
 ```
@@ -207,13 +214,10 @@ Disclaimer: This project is not in any way affiliated with NDI® or NewTek/Vizrt
 
 See this [guide](docs/custom-overlay.md).
 
-## Usage of SIMD and nightly Rust
-[Fabian Wunsch](https://github.com/fabi321) has introduced initial support for SIMD when parsing the hexadecimal color values in [#5](https://github.com/sbernauer/breakwater/pull/5). Thanks!
-We might be able to extend the support, parsing the decimal coordinates or blending colors using alpha using SIMD would be awesome as well. PRs welcome!
+## Usage of SIMD
 
-As `portable_simd` is a unstable feature, we configured this project to use nightly Rust in `rust-toolchain.toml`. Once the feature is stable we can switch back to stable Rust.
-
-If the SIMD or nightly part causes any problems on your setup please reach out by [creating an Issue](https://github.com/sbernauer/breakwater/issues/new)!
+The SIMD code uses [fearless_simd](https://github.com/linebender/fearless_simd), which detects the best instruction set of the CPU (e.g. SSE4.2, AVX2 or AVX-512) at runtime.
+So the release binaries and the Docker image, which are built for baseline x86-64, still make use of the CPU breakwater runs on.
 
 ### SIMD paper
 

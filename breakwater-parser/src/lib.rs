@@ -1,10 +1,3 @@
-// Needed for original implementation
-#![feature(portable_simd)]
-// Used in the [`FrameBuffer`] trait
-#![feature(associated_type_defaults)]
-// Used to conditionally require [`MultiPixelSet`] in the [`OriginalParser`]
-#![feature(trait_alias)]
-
 use const_format::formatcp;
 
 #[cfg(target_arch = "x86_64")]
@@ -12,7 +5,9 @@ mod assembler;
 mod framebuffer;
 mod memchr;
 mod original;
+mod parser_implementation;
 mod refactored;
+mod simd;
 
 #[cfg(target_arch = "x86_64")]
 pub use assembler::AssemblerParser;
@@ -26,7 +21,9 @@ pub use framebuffer::{
 };
 pub use memchr::MemchrParser;
 pub use original::{OriginalParser, OriginalParserFrameBuffer};
+pub use parser_implementation::ParserImplementation;
 pub use refactored::RefactoredParser;
+pub use simd::SimdParser;
 
 pub const HELP_TEXT: &[u8] = formatcp!("\
 Pixelflut server powered by breakwater https://github.com/sbernauer/breakwater
