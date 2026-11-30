@@ -9,11 +9,11 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.22.0"
+version = "0.23.0"
 license = "Beerware"
 authors = ["Sebastian Bernauer <bernauerse@web.de>"]
 edition = "2024"
-repository = "https://github.com/sernauer/breakwater"
+repository = "https://github.com/sbernauer/breakwater"
 
 [workspace.dependencies]
 async-trait = "0.1"
@@ -25,15 +25,17 @@ clap = { version = "4.6", features = ["derive"] }
 color-eyre = "0.6"
 const_format = "0.2"
 criterion = { version = "0.8", features = ["async_tokio"] }
-eframe = { version = "0.36", default-features = false, features = ["glow", "default_fonts", "persistence", "wayland", "x11"] }
-egui = "0.36"
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "persistence", "wayland", "x11"] }
+egui = "0.37"
+fearless_simd = "1.3"
+fearless_simd_macros = "0.1"
 # zlib-rs is the currently fastest backend. See breakwater/src/sinks/web/README.md for performance considerations
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 futures = "0.3"
 humantime = "2.4"
-libdeflater = "1.25"
+libdeflater = "1.26"
 libloading = "0.9"
-local-ip-address = "0.6.3"
+local-ip-address = "0.6"
 memadvise = "0.1"
 memchr = "2.8"
 number_prefix = "0.4"
@@ -42,7 +44,7 @@ page_size = "0.6"
 pixelbomber = "1.2"
 postcard = { version = "1.1", features = ["use-std"] }
 prometheus_exporter = "0.8"
-rstest = "0.26"
+rstest = "0.29"
 rusttype = "0.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -50,7 +52,7 @@ shared_memory = "0.12"
 simple_moving_average = "1.0"
 softbuffer = "0.4"
 thiserror = "2.0"
-tokio = { version = "1.53", features = ["fs", "rt-multi-thread", "net", "io-util", "macros", "process", "signal", "sync", "time"] }
+tokio = { version = "1.54", features = ["fs", "rt-multi-thread", "net", "io-util", "macros", "process", "signal", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -59,9 +61,9 @@ vncserver = "0.2"
 winit = "0.30"
 
 # Uses the given path when used locally, and uses the specified version from crates.io when published.
-breakwater-parser = { path = "breakwater-parser", version = "0.22.0", default-features = false }
-breakwater = { path = "breakwater", version = "0.22.0", default-features = false }
-breakwater-egui-overlay = { path = "breakwater-egui-overlay", version = "0.22.0", default-features = false }
+breakwater-parser = { path = "breakwater-parser", version = "0.23.0", default-features = false }
+breakwater = { path = "breakwater", version = "0.23.0", default-features = false }
+breakwater-egui-overlay = { path = "breakwater-egui-overlay", version = "0.23.0", default-features = false }
 
 [profile.dev]
 opt-level = 3
@@ -73,7 +75,7 @@ codegen-units = 1
 # panic = "abort" # You can enable this, but I prefer to get actual stack traces
 
 [patch.crates-io]
-# https://github.com/rayylee/libvnc-rs/pull/2: Update bindgen to 0.69
+# We need various bindgen upgrades, so it builds on newer clang versions
 # Also https://github.com/sbernauer/libvnc-rs/commit/2bf903ad64c7e33554b011eb05f96c11eadb8821 to get breakwater to build on NixOS
 vncserver = { git = 'https://github.com/sbernauer/libvnc-rs.git' }
 
