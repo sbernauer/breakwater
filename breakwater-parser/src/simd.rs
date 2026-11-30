@@ -119,7 +119,6 @@ fn parse_simd<S: Simd, FB: FrameBuffer>(
 
     // Only lines ending before this are parsed, the lookahead guarantees all reads stay in bounds
     let loop_end = buffer.len().saturating_sub(PARSER_LOOKAHEAD);
-    let newline_chars = u8x64::splat(simd, b'\n');
     let mut line_start = 0;
     // Keep the offsets in a vector register, stage 2 already uses all general purpose registers. As
     // two integers one of them got spilled to the stack, which cost 12% on the ordered benchmark.
@@ -133,51 +132,31 @@ fn parse_simd<S: Simd, FB: FrameBuffer>(
 
         // Stage 1: collect the offsets of all newlines in the chunk
         let mut newline_count = 0;
-        // Collects the newlines of the 64 byte block, as far as `mask` allows
-        let mut collect_block = |block: usize, mask: u64| {
-            // SAFETY: `block < loop_end`, so the lookahead guarantees 64 readable bytes
-            let chars = unsafe { (buffer.as_ptr().add(block) as *const [u8; 64]).read_unaligned() };
-            let mut newlines = u8x64::simd_from(simd, chars)
-                .simd_eq(newline_chars)
-                .to_bitmask()
-                & mask;
-            let block_count = newlines.count_ones() as usize;
-            let block_offset = (block - chunk_start) as u16;
-
-            // Always write a fixed number of offsets, so the loop doesn't branch on the number of
-            // newlines. The ones past `block_count` are garbage, the next block overwrites them.
-            // SAFETY: There is at most one newline per byte, so `newline_count` is at most
-            // `block - chunk_start < CHUNK_SIZE`. `newline_offsets` has `MAX_OFFSETS_PER_BLOCK`
-            // more entries than that.
-            let offsets = unsafe {
-                &mut *parser
-                    .newline_offsets
-                    .as_mut_ptr()
-                    .add(newline_count)
-                    .cast::<[u16; MAX_OFFSETS_PER_BLOCK]>()
-            };
-            let written = write_newline_offsets(simd, newlines, block_offset, offsets);
-            if block_count > written {
-                // Only garbage input has this many newlines per block
-                let mut index = newline_count;
-                while newlines != 0 {
-                    parser.newline_offsets[index] = block_offset + newlines.trailing_zeros() as u16;
-                    newlines &= newlines - 1;
-                    index += 1;
-                }
-            }
-
-            newline_count += block_count;
-        };
         // Only the last block can reach beyond `chunk_end`, so the others don't need a mask
         let full_blocks_end = chunk_end - (chunk_end - chunk_start) % 64;
         let mut block = chunk_start;
         while block < full_blocks_end {
-            collect_block(block, u64::MAX);
+            newline_count += collect_newlines(
+                simd,
+                buffer,
+                chunk_start,
+                block,
+                u64::MAX,
+                &mut parser.newline_offsets,
+                newline_count,
+            );
             block += 64;
         }
         if block < chunk_end {
-            collect_block(block, (1 << (chunk_end - block)) - 1);
+            newline_count += collect_newlines(
+                simd,
+                buffer,
+                chunk_start,
+                block,
+                (1 << (chunk_end - block)) - 1,
+                &mut parser.newline_offsets,
+                newline_count,
+            );
         }
 
         // Stage 2: parse the lines, see `parse_lines` for the two variants
@@ -239,6 +218,57 @@ fn parse_simd<S: Simd, FB: FrameBuffer>(
     parser.offsets = offsets.into();
 
     last_byte_parsed
+}
+
+/// Stage 1: Writes the offsets of the newlines in the 64 byte block at `block` (relative to
+/// `chunk_start`) to `newline_offsets`, starting at index `newline_count`. Only the bytes selected
+/// by `mask` count. Returns the number of newlines found.
+// A function and not a closure in `parse_simd`, as a closure doesn't get the target features of the
+// SIMD level. On AVX2, where the closure was too big to be inlined, it called the fearless_simd
+// kernels for every 32 bytes, which made the whole parser 2x slower.
+#[inline(always)]
+fn collect_newlines<S: Simd>(
+    simd: S,
+    buffer: &[u8],
+    chunk_start: usize,
+    block: usize,
+    mask: u64,
+    newline_offsets: &mut [u16],
+    newline_count: usize,
+) -> usize {
+    // SAFETY: `parse_simd` only passes blocks starting before `loop_end`, so the lookahead
+    // guarantees 64 readable bytes
+    let chars = unsafe { (buffer.as_ptr().add(block) as *const [u8; 64]).read_unaligned() };
+    let mut newlines = u8x64::simd_from(simd, chars)
+        .simd_eq(u8x64::splat(simd, b'\n'))
+        .to_bitmask()
+        & mask;
+    let block_count = newlines.count_ones() as usize;
+    let block_offset = (block - chunk_start) as u16;
+
+    // Always write a fixed number of offsets, so the loop doesn't branch on the number of
+    // newlines. The ones past `block_count` are garbage, the next block overwrites them.
+    // SAFETY: There is at most one newline per byte, so `newline_count` is at most
+    // `block - chunk_start < CHUNK_SIZE`. `newline_offsets` has `MAX_OFFSETS_PER_BLOCK`
+    // more entries than that.
+    let offsets = unsafe {
+        &mut *newline_offsets
+            .as_mut_ptr()
+            .add(newline_count)
+            .cast::<[u16; MAX_OFFSETS_PER_BLOCK]>()
+    };
+    let written = write_newline_offsets(simd, newlines, block_offset, offsets);
+    if block_count > written {
+        // Only garbage input has this many newlines per block
+        let mut index = newline_count;
+        while newlines != 0 {
+            newline_offsets[index] = block_offset + newlines.trailing_zeros() as u16;
+            newlines &= newlines - 1;
+            index += 1;
+        }
+    }
+
+    block_count
 }
 
 /// Stage 2: Parses the lines ending at the `newline_offsets` (relative to `chunk_start`). The first
