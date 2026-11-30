@@ -263,7 +263,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                 // TODO: Support alpha channel (behind alpha feature flag)
                 self.fb
-                    .set(x as usize, y as usize, rgba & 0x00ff_ffff, current_ts);
+                    .set(x as usize, y as usize, rgba | 0xff00_0000, current_ts);
                 //                 P   B   XX  YY  RGBA
                 last_byte_parsed = i + 1 + 2 + 2 + 4;
                 i += 10;
