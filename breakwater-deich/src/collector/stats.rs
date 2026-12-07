@@ -81,8 +81,8 @@ impl CollectorStatistics {
     }
 
     /// Builds the event published to the sinks: persistent grand totals for bytes/denied, plus the
-    /// live connection gauge summed across currently-connected workers. `previous_bytes` carries
-    /// the last tick's total so we can derive a per-second rate at the collector.
+    /// live values summed across the connected workers' latest snapshots: connections, bytes per
+    /// second (in total and per IP) and the statistic event count.
     pub fn published_event(&self) -> StatisticsInformationEvent {
         let mut bytes_per_s = 0;
         let mut bytes_per_s_for_ip = HashMap::new();

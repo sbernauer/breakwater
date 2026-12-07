@@ -89,8 +89,11 @@ pub struct CollectorCliArgs {
     #[clap(long, default_value_t = 1080)]
     pub height: u32,
 
-    /// Frames per second the workers should sync at. Sent to every worker as part of its config.
-    /// Must stay well below the ~536 ms window the per-pixel timestamp can represent.
+    /// Frames per second the workers send their framebuffer at, and the collector renders at. Sent
+    /// to every worker as part of its config.
+    ///
+    /// Each frame is the full framebuffer with 8 bytes per pixel, e.g. 16.6 MB at 1920x1080, so at
+    /// 30 fps every worker sends about 4 Gbit/s to the collector.
     #[clap(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
     pub fps: u32,
 

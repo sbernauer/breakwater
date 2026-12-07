@@ -6,10 +6,11 @@
 //! the worker then streams full framebuffers (and periodic statistics) until the connection drops.
 //!
 //! Control messages are serialized with [`postcard`] and length-delimited (a little-endian `u32`
-//! length prefix), so the message set can grow into richer enums over time. A framebuffer blob
-//! (~12 MB) is deliberately *not* serialized: a [`WorkerMessage::Framebuffer`] marker is immediately
-//! followed on the wire by [`WorkerConfig::frame_size_bytes`] raw bytes. [`Connection`] owns that
-//! "marker then raw blob" contract, so no caller has to remember it.
+//! length prefix), so the message set can grow into richer enums over time. A framebuffer blob (8
+//! bytes per pixel, so 16.6 MB at 1920×1080) is deliberately *not* serialized: a
+//! [`WorkerMessage::Framebuffer`] marker is immediately followed on the wire by
+//! [`WorkerConfig::frame_size_bytes`] raw bytes. [`Connection`] owns that "marker then raw blob"
+//! contract, so no caller has to remember it.
 
 use std::{
     io,
