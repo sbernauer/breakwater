@@ -9,6 +9,7 @@ COPY breakwater-parser/ breakwater-parser/
 COPY breakwater-parser-c-bindings/ breakwater-parser-c-bindings/
 COPY breakwater-egui-overlay/ breakwater-egui-overlay/
 COPY breakwater/ breakwater/
+COPY breakwater-deich/ breakwater-deich/
 COPY Cargo.toml .
 COPY Cargo.lock .
 COPY rust-toolchain.toml .
@@ -19,7 +20,7 @@ COPY Arial.ttf .
 #   users to think it should work (which it doesn't). So let's not enable that feature
 # * We pick libdeflater over zlib-rs as it performs better in our default case, see breakwater/src/sinks/web/README.md for details.
 #   We only need to have a C compiler available.
-RUN cargo build --release --no-default-features --features prometheus,vnc,web,web-libdeflate,binary-set-pixel
+RUN cargo build --release --package breakwater --no-default-features --features prometheus,vnc,web,web-libdeflate,binary-set-pixel
 
 FROM debian:trixie-slim AS final
 RUN apt-get update && \
