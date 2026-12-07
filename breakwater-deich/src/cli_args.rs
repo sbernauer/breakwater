@@ -129,16 +129,17 @@ mod tests {
         CliArgs::from_arg_matches(&matches)?.validate(&mut cmd, &matches)
     }
 
-    #[cfg(feature = "web")]
+    // The ffmpeg sink is the only one that exists without any feature, so these tests run with
+    // every feature set.
     #[test]
     fn collector_rejects_sink_option_without_its_sink() {
         let error = validate(&[
             "breakwater-deich",
             "collector",
-            "--web-listen-address",
-            "[::]:8081",
+            "--ffmpeg-rtmp-address",
+            "rtmp://127.0.0.1:1935/live/test",
         ])
-        .expect_err("the web sink is not enabled");
+        .expect_err("the ffmpeg sink is not enabled");
 
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         assert!(
@@ -147,17 +148,16 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "web")]
     #[test]
     fn collector_accepts_sink_option_with_its_sink() {
         validate(&[
             "breakwater-deich",
             "collector",
             "--enable-sink",
-            "web",
-            "--web-listen-address",
-            "[::]:8081",
+            "ffmpeg",
+            "--ffmpeg-rtmp-address",
+            "rtmp://127.0.0.1:1935/live/test",
         ])
-        .expect("the web sink is enabled");
+        .expect("the ffmpeg sink is enabled");
     }
 }
