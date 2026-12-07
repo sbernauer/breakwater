@@ -104,11 +104,11 @@ pub fn frame_period(fps: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
 }
 
-/// What a worker sent us: either a full framebuffer (already read off the wire into an owned buffer)
-/// or a statistics snapshot. The one-shot [`WorkerMessage::Hello`] is consumed at [`accept`] time.
+/// What a worker sent us: either a full framebuffer (already read off the wire into the caller's
+/// buffer) or a statistics snapshot. The one-shot [`WorkerMessage::Hello`] is consumed at
+/// [`accept`] time.
 pub enum WorkerData {
     Framebuffer {
-        pixels: Vec<TimeTrackingPixel>,
         /// Time spent reading the blob off the wire — the transfer itself, not the idle wait for the
         /// next frame that precedes it.
         recv_duration: Duration,
@@ -116,7 +116,7 @@ pub enum WorkerData {
         /// worker clock ahead of the collector's).
         latency: Duration,
     },
-    Statistics(StatisticsInformationEvent),
+    Statistics(Box<StatisticsInformationEvent>),
 }
 
 /// A length-delimited, postcard-framed connection over some byte stream. It owns the deich wire
@@ -153,37 +153,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     /// Collector side: read the next framebuffer or statistics message. For a framebuffer the raw
-    /// blob is read here into a fresh `pixel_count`-long buffer (allocated only when a framebuffer
-    /// actually arrives), so callers never touch the "raw bytes follow the marker" contract. A
-    /// second [`WorkerMessage::Hello`] mid-stream is a protocol error.
+    /// blob is read here straight into `frame`, which must be one pixel per canvas pixel, so
+    /// callers never touch the "raw bytes follow the marker" contract. Every byte of `frame` is
+    /// overwritten, so it can be a reused buffer. A second [`WorkerMessage::Hello`] mid-stream is a
+    /// protocol error.
     ///
     /// Fails with [`io::ErrorKind::TimedOut`] if the message doesn't arrive in full within
     /// [`WORKER_TIMEOUT`]. The connection is unusable after that, as a message may be half read.
-    pub async fn recv_worker_data(&mut self, pixel_count: usize) -> io::Result<WorkerData> {
-        with_worker_timeout(self.recv_worker_data_untimed(pixel_count)).await
+    pub async fn recv_worker_data(
+        &mut self,
+        frame: &mut [TimeTrackingPixel],
+    ) -> io::Result<WorkerData> {
+        with_worker_timeout(self.recv_worker_data_untimed(frame)).await
     }
 
-    async fn recv_worker_data_untimed(&mut self, pixel_count: usize) -> io::Result<WorkerData> {
+    async fn recv_worker_data_untimed(
+        &mut self,
+        frame: &mut [TimeTrackingPixel],
+    ) -> io::Result<WorkerData> {
         match self.recv_message::<WorkerMessage>().await? {
             WorkerMessage::Framebuffer { sent_at_ns } => {
-                let mut pixels = vec![TimeTrackingPixel::default(); pixel_count];
                 // Time only the blob read (the transfer), not the idle wait that `recv_message`
                 // above spent blocking for the next frame.
                 let started = Instant::now();
-                self.stream
-                    .read_exact(pixels_as_bytes_mut(&mut pixels))
-                    .await?;
+                self.stream.read_exact(pixels_as_bytes_mut(frame)).await?;
                 let recv_duration = started.elapsed();
                 let latency = Duration::from_nanos(
                     get_current_ns_since_unix_epoch().saturating_sub(sent_at_ns),
                 );
                 Ok(WorkerData::Framebuffer {
-                    pixels,
                     recv_duration,
                     latency,
                 })
             }
-            WorkerMessage::Statistics(event) => Ok(WorkerData::Statistics(*event)),
+            WorkerMessage::Statistics(event) => Ok(WorkerData::Statistics(event)),
             WorkerMessage::Hello { worker_id } => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected second hello (worker id {worker_id}) mid-stream"),
@@ -330,16 +333,19 @@ mod tests {
             .await
             .unwrap();
 
-        match collector.recv_worker_data(2).await.unwrap() {
-            WorkerData::Framebuffer { pixels, .. } => {
-                assert_eq!(pixels.len(), 2);
-                assert_eq!(pixels[0].rgb(), 0x00_00ff);
-                assert_eq!(pixels[0].timestamp(), 42);
+        // Garbage in the reused receive buffer must be overwritten completely.
+        let mut frame = vec![TimeTrackingPixel::new(0xff_ffff, 7); 2];
+        match collector.recv_worker_data(&mut frame).await.unwrap() {
+            WorkerData::Framebuffer { .. } => {
+                assert_eq!(frame[0].rgb(), 0x00_00ff);
+                assert_eq!(frame[0].timestamp(), 42);
+                assert_eq!(frame[1].rgb(), 0);
+                assert_eq!(frame[1].timestamp(), 0);
             }
             WorkerData::Statistics(_) => panic!("expected a framebuffer first"),
         }
 
-        match collector.recv_worker_data(2).await.unwrap() {
+        match collector.recv_worker_data(&mut frame).await.unwrap() {
             WorkerData::Statistics(event) => assert_eq!(event.bytes, 1234),
             WorkerData::Framebuffer { .. } => panic!("expected statistics second"),
         }
@@ -353,7 +359,8 @@ mod tests {
         let (_worker, server) = tokio::io::duplex(1 << 16);
         let mut collector = Connection::new(server);
 
-        let Err(error) = collector.recv_worker_data(2).await else {
+        let mut frame = vec![TimeTrackingPixel::default(); 2];
+        let Err(error) = collector.recv_worker_data(&mut frame).await else {
             panic!("expected a timeout, but received data");
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);

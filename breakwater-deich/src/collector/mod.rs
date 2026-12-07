@@ -1,11 +1,11 @@
-//! The collector role: accepts worker connections, keeps each worker's latest framebuffer, and on a
-//! fixed render cadence merges them into a long-term [`Canvas`] that the sinks display.
+//! The collector role: accepts worker connections, keeps each worker's newest framebuffer, and on a
+//! fixed render cadence merges the new ones into a long-term [`Canvas`] that the sinks display.
 //!
 //! There is no frame numbering, window or shared schedule. Because the canvas merges by absolute
 //! per-pixel timestamp (last-write-wins, which is *commutative*) and each worker sends a *full*
 //! framebuffer that supersedes its earlier ones, the collector can simply keep only the newest frame
-//! per worker and fold them all in every render tick — order and arrival timing don't matter. See
-//! [`Canvas`] for the correctness argument.
+//! per worker and fold it in once on the next render tick — order and arrival timing don't matter.
+//! See [`Canvas`] for the correctness argument.
 
 pub mod canvas;
 pub mod stats;
@@ -29,6 +29,7 @@ use color_eyre::eyre::{self, Context};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc},
+    task::spawn_blocking,
     time::{MissedTickBehavior, interval, sleep},
 };
 use tracing::{debug, info, warn};
@@ -46,15 +47,22 @@ use crate::{
 /// would spin and flood the log. Workers retry every second anyway.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
-/// Each connected worker's latest full framebuffer (`None` until its first frame arrives).
-type LatestFrame = Option<Arc<Vec<TimeTrackingPixel>>>;
+/// A worker's newest full framebuffer that the render loop hasn't merged yet (`None` if there is
+/// none).
+type UnmergedFrame = Option<Vec<TimeTrackingPixel>>;
 
 /// The connected workers, keyed by UUID. A duplicate UUID is refused at connect time, so each entry
 /// maps to exactly one live connection. A connection that goes silent is dropped after
 /// [`protocol::WORKER_TIMEOUT`], which frees its UUID. Read by the render loop every tick and
 /// written by the worker connections on (dis)connect and per frame — a `std` (sync) `Mutex` because
 /// every critical section is a short map op that never crosses an `.await`.
-type Workers = Arc<Mutex<HashMap<Uuid, LatestFrame>>>;
+type Workers = Arc<Mutex<HashMap<Uuid, UnmergedFrame>>>;
+
+/// Frame buffers the render loop has merged, for the worker connections to receive their next frame
+/// into, so a frame costs no allocation. A buffer is only allocated while the pool is empty, so the
+/// pool never holds more buffers than were in use at the peak: about three per worker (one being
+/// received, one waiting to be merged and one being merged).
+type FramePool = Arc<Mutex<Vec<Vec<TimeTrackingPixel>>>>;
 
 /// Collector-wide statistics, shared between the worker-connection tasks (which feed it) and
 /// [`publish_statistics`] (which reads it).
@@ -82,6 +90,7 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     );
 
     let workers: Workers = Arc::new(Mutex::new(HashMap::new()));
+    let frame_pool = FramePool::default();
 
     // Persistent per-IP statistics: seed the grand totals from the save file (if any) so the "big
     // numbers" survive restarts; the live per-worker view is rebuilt as workers (re)connect.
@@ -127,9 +136,15 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
         workers.clone(),
         statistics.clone(),
         metrics.clone(),
+        frame_pool.clone(),
         config,
     ));
-    let render_task = tokio::spawn(render_loop(workers.clone(), render_fb.clone(), config));
+    let render_task = tokio::spawn(render_loop(
+        workers.clone(),
+        frame_pool,
+        render_fb.clone(),
+        config,
+    ));
     let publish_task = tokio::spawn(publish_statistics(
         statistics.clone(),
         statistics_information_tx,
@@ -184,6 +199,7 @@ async fn accept_workers(
     workers: Workers,
     statistics: SharedStatistics,
     metrics: Arc<CollectorMetrics>,
+    frame_pool: FramePool,
     config: WorkerConfig,
 ) {
     loop {
@@ -199,8 +215,19 @@ async fn accept_workers(
         let workers = workers.clone();
         let statistics = statistics.clone();
         let metrics = metrics.clone();
+        let frame_pool = frame_pool.clone();
         tokio::spawn(async move {
-            match handle_worker(stream, peer, config, &workers, &statistics, &metrics).await {
+            let result = handle_worker(
+                stream,
+                peer,
+                config,
+                &workers,
+                &statistics,
+                &metrics,
+                &frame_pool,
+            )
+            .await;
+            match result {
                 // The read loop only ever returns on error; a clean disconnect shows up as EOF.
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     debug!(%peer, "Worker connection closed");
@@ -221,6 +248,7 @@ async fn handle_worker(
     workers: &Workers,
     statistics: &SharedStatistics,
     metrics: &CollectorMetrics,
+    frame_pool: &FramePool,
 ) -> io::Result<()> {
     let (mut connection, worker_id) = protocol::accept(stream).await?;
 
@@ -241,6 +269,7 @@ async fn handle_worker(
         workers,
         statistics,
         metrics,
+        frame_pool,
     )
     .await;
 
@@ -254,8 +283,8 @@ async fn handle_worker(
     result
 }
 
-/// Sends the worker its config, then reads its messages forever: keeping its latest framebuffer and
-/// recording each statistics snapshot, until the connection drops.
+/// Sends the worker its config, then reads its messages forever: handing each framebuffer to the
+/// render loop and recording each statistics snapshot, until the connection drops.
 async fn serve_worker(
     connection: &mut Connection<TcpStream>,
     worker_id: Uuid,
@@ -263,30 +292,31 @@ async fn serve_worker(
     workers: &Workers,
     statistics: &SharedStatistics,
     metrics: &CollectorMetrics,
+    frame_pool: &FramePool,
 ) -> io::Result<()> {
     connection.send_config(config).await?;
     let pixel_count = config.pixel_count();
     let frame_size_bytes = config.frame_size_bytes() as u64;
     // Cache this worker's metric handles once, so the per-frame path skips the label lookup.
     let recorder = metrics.recorder(worker_id);
+    let mut frame = take_frame_buffer(frame_pool, pixel_count);
 
     loop {
-        match connection.recv_worker_data(pixel_count).await? {
+        match connection.recv_worker_data(&mut frame).await? {
             WorkerData::Framebuffer {
-                pixels,
                 recv_duration,
                 latency,
             } => {
                 recorder.observe_frame(recv_duration, latency, frame_size_bytes);
-                // Keep only this worker's latest frame; the render loop merges it. A full frame
-                // supersedes the worker's earlier ones, so there is nothing to accumulate here.
-                if let Some(slot) = workers
+                // Hand the frame to the render loop. A full frame supersedes the worker's earlier
+                // ones, so if the render loop hasn't merged the previous one yet, it's dropped and
+                // we receive the next frame into its buffer.
+                let superseded = workers
                     .lock()
                     .expect("workers lock poisoned")
                     .get_mut(&worker_id)
-                {
-                    *slot = Some(Arc::new(pixels));
-                }
+                    .and_then(|slot| slot.replace(frame));
+                frame = superseded.unwrap_or_else(|| take_frame_buffer(frame_pool, pixel_count));
             }
             WorkerData::Statistics(event) => {
                 // Fold this snapshot's increase into the grand totals; the publisher reads the
@@ -294,19 +324,31 @@ async fn serve_worker(
                 statistics
                     .lock()
                     .expect("collector statistics lock poisoned")
-                    .record(worker_id, event);
+                    .record(worker_id, *event);
             }
         }
     }
 }
 
-/// Renders at the configured frame rate: folds every connected worker's latest framebuffer into the
-/// long-term canvas (exact latest-write-per-pixel) and draws it to the framebuffer the sinks read.
+/// Takes a frame buffer from the pool, or allocates one if the pool is empty.
+fn take_frame_buffer(frame_pool: &FramePool, pixel_count: usize) -> Vec<TimeTrackingPixel> {
+    let pooled = frame_pool.lock().expect("frame pool lock poisoned").pop();
+    pooled.unwrap_or_else(|| vec![TimeTrackingPixel::default(); pixel_count])
+}
+
+/// Renders at the configured frame rate: folds every framebuffer that arrived since the last tick
+/// into the long-term canvas (exact latest-write-per-pixel), draws the canvas to the framebuffer the
+/// sinks read, and returns the merged frames' buffers to the pool.
 ///
 /// The canvas is persistent for the whole process lifetime, so it survives traffic gaps and worker
 /// restarts: with no new frames it keeps its last contents, and a restarted worker's blank frame
 /// can't overwrite live pixels (a blank pixel is never "newer" than real content).
-async fn render_loop(workers: Workers, render_fb: Arc<SimpleFrameBuffer>, config: WorkerConfig) {
+async fn render_loop(
+    workers: Workers,
+    frame_pool: FramePool,
+    render_fb: Arc<SimpleFrameBuffer>,
+    config: WorkerConfig,
+) {
     let mut canvas = Canvas::new(config.width as usize, config.height as usize);
     let mut ticker = interval(frame_period(config.fps));
     // Under load, pace renders a period apart rather than bursting to catch up on missed ticks.
@@ -315,19 +357,37 @@ async fn render_loop(workers: Workers, render_fb: Arc<SimpleFrameBuffer>, config
     loop {
         ticker.tick().await;
 
-        // Snapshot the current per-worker frames (cheap `Arc` clones) under a short lock, then merge
-        // outside it so worker connections never block on rendering.
-        let frames: Vec<Arc<Vec<TimeTrackingPixel>>> = workers
+        // Take the new frames out under a short lock, then merge outside it so worker connections
+        // never block on rendering.
+        let frames: Vec<Vec<TimeTrackingPixel>> = workers
             .lock()
             .expect("workers lock poisoned")
-            .values()
-            .filter_map(Clone::clone)
+            .values_mut()
+            .filter_map(Option::take)
             .collect();
-
-        for frame in &frames {
-            canvas.merge(frame);
+        // Nothing new: the sinks' framebuffer still shows the current canvas.
+        if frames.is_empty() {
+            continue;
         }
-        canvas.draw_to_framebuffer(&render_fb);
+
+        // Merging and drawing take milliseconds, so they run on the blocking pool instead of
+        // stalling a runtime worker thread.
+        let render_fb = render_fb.clone();
+        let (rendered_canvas, merged_frames) = spawn_blocking(move || {
+            for frame in &frames {
+                canvas.merge(frame);
+            }
+            canvas.draw_to_framebuffer(&render_fb);
+            (canvas, frames)
+        })
+        .await
+        .expect("rendering the canvas panicked");
+
+        canvas = rendered_canvas;
+        frame_pool
+            .lock()
+            .expect("frame pool lock poisoned")
+            .extend(merged_frames);
     }
 }
 
