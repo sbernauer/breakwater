@@ -33,7 +33,22 @@ use uuid::Uuid;
 const MAGIC: u32 = 0x6465_6963;
 
 /// Upper bound on a (length-delimited) control message, to reject garbage before allocating.
-/// Control messages are tiny; the big framebuffer blob is sent raw, outside this path.
+/// Most control messages are tiny; the big framebuffer blob is sent raw, outside this path.
+///
+/// The largest control message is a worker's statistics snapshot, sent every second. Its per-IP
+/// maps `bytes_for_ip` and `denied_connections_for_ip` are never pruned, so they grow with every
+/// client IP the worker sees until its session restarts. `connections_for_ip` only holds IPs with
+/// open connections, and `bytes_per_s_for_ip` only IPs with traffic in the last few seconds.
+///
+/// In postcard, a map entry is the IP (5 bytes for IPv4, 17 for IPv6) plus its value as a varint
+/// (3 bytes below 2 MiB, 4 below 256 MiB, 5 below 32 GiB, 6 below 4 TiB). So 1 MiB holds:
+/// - in `bytes_for_ip` alone: about 45,000-52,000 IPv6 or 95,000-130,000 IPv4 clients (20-23 or
+///   8-11 bytes each),
+/// - in all four maps: about 13,000 IPv6 or 34,000 IPv4 clients (79 or 31 bytes each).
+///
+/// Workers don't check this cap. A bigger snapshot fails the collector's read, which drops the
+/// connection: the worker restarts its session, so its clients are disconnected and its statistics
+/// start over.
 const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
 /// The longest the collector waits for a worker message to arrive in full. Workers send a frame at
