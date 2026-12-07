@@ -29,7 +29,7 @@ use color_eyre::eyre::{self, Context};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc},
-    time::{MissedTickBehavior, interval},
+    time::{MissedTickBehavior, interval, sleep},
 };
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -40,6 +40,11 @@ use crate::{
     metrics::{self, CollectorMetrics, METRICS_LOG_INTERVAL, StatisticsMetrics},
     protocol::{self, Connection, WorkerConfig, WorkerData, frame_period},
 };
+
+/// Pause after a failed accept. When the collector is out of file descriptors, the pending
+/// connection stays in the backlog and `accept` fails again at once, so without a pause the loop
+/// would spin and flood the log. Workers retry every second anyway.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Each connected worker's latest full framebuffer (`None` until its first frame arrives).
 type LatestFrame = Option<Arc<Vec<TimeTrackingPixel>>>;
@@ -172,20 +177,24 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Accepts worker connections forever, spawning a handler per connection. Only returns if accepting
-/// itself fails.
+/// Accepts worker connections forever, spawning a handler per connection. Never returns; a failed
+/// accept is logged and retried.
 async fn accept_workers(
     listener: TcpListener,
     workers: Workers,
     statistics: SharedStatistics,
     metrics: Arc<CollectorMetrics>,
     config: WorkerConfig,
-) -> eyre::Result<()> {
+) {
     loop {
-        let (stream, peer) = listener
-            .accept()
-            .await
-            .context("failed to accept worker connection")?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                warn!(%error, "Failed to accept worker connection; retrying");
+                sleep(ACCEPT_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
 
         let workers = workers.clone();
         let statistics = statistics.clone();

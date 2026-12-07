@@ -38,7 +38,8 @@ const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
 /// The longest the collector waits for a worker message to arrive in full. Workers send a frame at
 /// least once a second and statistics about once a second, so a longer silence means the connection
-/// is dead (e.g. the worker's host lost power, so no FIN or RST ever arrives).
+/// is dead (e.g. the worker's host lost power, so no FIN or RST ever arrives). It also bounds the
+/// handshake, so a connection that never says hello is closed instead of holding a socket forever.
 pub const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Messages the collector sends to a worker.
@@ -159,14 +160,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// Fails with [`io::ErrorKind::TimedOut`] if the message doesn't arrive in full within
     /// [`WORKER_TIMEOUT`]. The connection is unusable after that, as a message may be half read.
     pub async fn recv_worker_data(&mut self, pixel_count: usize) -> io::Result<WorkerData> {
-        timeout(WORKER_TIMEOUT, self.recv_worker_data_untimed(pixel_count))
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("worker sent no complete message within {WORKER_TIMEOUT:?}"),
-                )
-            })?
+        with_worker_timeout(self.recv_worker_data_untimed(pixel_count)).await
     }
 
     async fn recv_worker_data_untimed(&mut self, pixel_count: usize) -> io::Result<WorkerData> {
@@ -247,6 +241,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
         Ok(())
     }
+
+    /// Collector side: validate the handshake magic and read the worker's
+    /// [`WorkerMessage::Hello`], returning its UUID.
+    async fn recv_hello(&mut self) -> io::Result<Uuid> {
+        self.expect_magic().await?;
+
+        match self.recv_message::<WorkerMessage>().await? {
+            WorkerMessage::Hello { worker_id } => Ok(worker_id),
+            WorkerMessage::Framebuffer { .. } => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a hello message but got a framebuffer",
+            )),
+            WorkerMessage::Statistics(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a hello message but got statistics",
+            )),
+        }
+    }
+}
+
+/// Fails with [`io::ErrorKind::TimedOut`] if `future` takes longer than [`WORKER_TIMEOUT`].
+async fn with_worker_timeout<T>(future: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    timeout(WORKER_TIMEOUT, future).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("worker sent no complete message within {WORKER_TIMEOUT:?}"),
+        )
+    })?
 }
 
 /// Worker side: connect to the collector, announce ourselves with `worker_id`, and read the config
@@ -266,26 +288,13 @@ pub async fn connect(
 }
 
 /// Collector side: validate the handshake and read the worker's [`WorkerMessage::Hello`], returning
-/// the connection and the worker's UUID so it can be attributed.
-pub async fn accept(stream: TcpStream) -> io::Result<(Connection<TcpStream>, Uuid)> {
+/// the connection and the worker's UUID so it can be attributed. Fails with
+/// [`io::ErrorKind::TimedOut`] if the handshake doesn't complete within [`WORKER_TIMEOUT`].
+pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+) -> io::Result<(Connection<S>, Uuid)> {
     let mut connection = Connection::new(stream);
-    connection.expect_magic().await?;
-
-    let worker_id = match connection.recv_message::<WorkerMessage>().await? {
-        WorkerMessage::Hello { worker_id } => worker_id,
-        WorkerMessage::Framebuffer { .. } => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a hello message but got a framebuffer",
-            ));
-        }
-        WorkerMessage::Statistics(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a hello message but got statistics",
-            ));
-        }
-    };
+    let worker_id = with_worker_timeout(connection.recv_hello()).await?;
 
     Ok((connection, worker_id))
 }
@@ -346,6 +355,19 @@ mod tests {
 
         let Err(error) = collector.recv_worker_data(2).await else {
             panic!("expected a timeout, but received data");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A connection that never completes the handshake is closed after [`WORKER_TIMEOUT`] instead
+    /// of holding its socket forever.
+    #[tokio::test(start_paused = true)]
+    async fn accept_times_out_without_handshake() {
+        // Keep the client end alive: dropping it would close the connection and cause an EOF.
+        let (_client, server) = tokio::io::duplex(1 << 16);
+
+        let Err(error) = accept(server).await else {
+            panic!("expected a timeout, but the handshake succeeded");
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
