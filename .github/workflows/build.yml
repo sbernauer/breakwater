@@ -97,6 +97,8 @@ jobs:
         run: cargo clippy --all-targets --features prometheus,binary-set-pixel,egui,winit,vnc,ndi,time-tracking -- -D warnings
       - name: Run clippy (all compatible features for breakwater)
         run: cargo clippy -p breakwater --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit,vnc,ndi -- -D warnings
+      - name: Run clippy on the web sink's libdeflate frame compressor
+        run: cargo clippy -p breakwater --all-targets --features web-libdeflate -- -D warnings
 
   run_rustdoc:
     name: Run RustDoc
