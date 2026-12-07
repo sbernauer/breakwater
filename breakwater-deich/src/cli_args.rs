@@ -13,6 +13,26 @@ pub struct CliArgs {
     pub role: Role,
 }
 
+impl CliArgs {
+    /// Checks what clap can't express itself, see [`SinkCliArgs::validate`]. Only the collector has
+    /// sinks. `cmd` and `matches` are the top-level ones; the sink options belong to the collector
+    /// subcommand, so its command and matches are validated.
+    pub fn validate(
+        &self,
+        cmd: &mut clap::Command,
+        matches: &clap::ArgMatches,
+    ) -> Result<(), clap::Error> {
+        let Role::Collector(args) = &self.role else {
+            return Ok(());
+        };
+        let (name, sub_matches) = matches.subcommand().expect("a role subcommand is required");
+        let sub_cmd = cmd
+            .find_subcommand_mut(name)
+            .expect("clap only matches existing subcommands");
+        args.sinks.validate(sub_cmd, sub_matches)
+    }
+}
+
 #[derive(clap::Subcommand, Debug)]
 pub enum Role {
     /// Run a worker: A Pixelflut server that continuously syncs its framebuffer to the collector.
@@ -94,4 +114,50 @@ pub struct PrometheusCliArgs {
     /// the same default port is fine for all of them; override it if you colocate roles on one host.
     #[clap(long, default_value = "[::]:9100")]
     pub prometheus_listen_address: SocketAddr,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, FromArgMatches};
+
+    use super::*;
+
+    /// Parses and validates `argv` the same way `main` does.
+    fn validate(argv: &[&str]) -> Result<(), clap::Error> {
+        let mut cmd = CliArgs::command();
+        let matches = cmd.try_get_matches_from_mut(argv)?;
+        CliArgs::from_arg_matches(&matches)?.validate(&mut cmd, &matches)
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn collector_rejects_sink_option_without_its_sink() {
+        let error = validate(&[
+            "breakwater-deich",
+            "collector",
+            "--web-listen-address",
+            "[::]:8081",
+        ])
+        .expect_err("the web sink is not enabled");
+
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(
+            error.to_string().contains("breakwater-deich collector"),
+            "the error should show the collector's usage, got: {error}"
+        );
+    }
+
+    #[cfg(feature = "web")]
+    #[test]
+    fn collector_accepts_sink_option_with_its_sink() {
+        validate(&[
+            "breakwater-deich",
+            "collector",
+            "--enable-sink",
+            "web",
+            "--web-listen-address",
+            "[::]:8081",
+        ])
+        .expect("the web sink is enabled");
+    }
 }

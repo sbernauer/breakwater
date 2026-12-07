@@ -9,16 +9,14 @@ async fn main() -> eyre::Result<()> {
     let mut cmd = CliArgs::command();
     let matches = cmd.get_matches_mut();
     let args = CliArgs::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if let Err(e) = args.validate(&mut cmd, &matches) {
+        e.exit();
+    }
 
     breakwater::init_telemetry()?;
 
     match args.role {
         Role::Worker(args) => breakwater_deich::worker::run(*args).await,
-        Role::Collector(args) => {
-            if let Err(e) = args.sinks.validate(&mut cmd, &matches) {
-                e.exit();
-            }
-            breakwater_deich::collector::run(*args).await
-        }
+        Role::Collector(args) => breakwater_deich::collector::run(*args).await,
     }
 }
