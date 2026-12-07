@@ -45,9 +45,10 @@ use crate::{
 type LatestFrame = Option<Arc<Vec<TimeTrackingPixel>>>;
 
 /// The connected workers, keyed by UUID. A duplicate UUID is refused at connect time, so each entry
-/// maps to exactly one live connection. Read by the render loop every tick and written by the worker
-/// connections on (dis)connect and per frame — a `std` (sync) `Mutex` because every critical section
-/// is a short map op that never crosses an `.await`.
+/// maps to exactly one live connection. A connection that goes silent is dropped after
+/// [`protocol::WORKER_TIMEOUT`], which frees its UUID. Read by the render loop every tick and
+/// written by the worker connections on (dis)connect and per frame — a `std` (sync) `Mutex` because
+/// every critical section is a short map op that never crosses an `.await`.
 type Workers = Arc<Mutex<HashMap<Uuid, LatestFrame>>>;
 
 /// Collector-wide statistics, shared between the worker-connection tasks (which feed it) and

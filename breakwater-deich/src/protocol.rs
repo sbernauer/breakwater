@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
+    time::timeout,
 };
 use uuid::Uuid;
 
@@ -34,6 +35,11 @@ const MAGIC: u32 = 0x6465_6963;
 /// Upper bound on a (length-delimited) control message, to reject garbage before allocating.
 /// Control messages are tiny; the big framebuffer blob is sent raw, outside this path.
 const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
+
+/// The longest the collector waits for a worker message to arrive in full. Workers send a frame at
+/// least once a second and statistics about once a second, so a longer silence means the connection
+/// is dead (e.g. the worker's host lost power, so no FIN or RST ever arrives).
+pub const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Messages the collector sends to a worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,7 +155,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// blob is read here into a fresh `pixel_count`-long buffer (allocated only when a framebuffer
     /// actually arrives), so callers never touch the "raw bytes follow the marker" contract. A
     /// second [`WorkerMessage::Hello`] mid-stream is a protocol error.
+    ///
+    /// Fails with [`io::ErrorKind::TimedOut`] if the message doesn't arrive in full within
+    /// [`WORKER_TIMEOUT`]. The connection is unusable after that, as a message may be half read.
     pub async fn recv_worker_data(&mut self, pixel_count: usize) -> io::Result<WorkerData> {
+        timeout(WORKER_TIMEOUT, self.recv_worker_data_untimed(pixel_count))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("worker sent no complete message within {WORKER_TIMEOUT:?}"),
+                )
+            })?
+    }
+
+    async fn recv_worker_data_untimed(&mut self, pixel_count: usize) -> io::Result<WorkerData> {
         match self.recv_message::<WorkerMessage>().await? {
             WorkerMessage::Framebuffer { sent_at_ns } => {
                 let mut pixels = vec![TimeTrackingPixel::default(); pixel_count];
@@ -314,5 +334,19 @@ mod tests {
             WorkerData::Statistics(event) => assert_eq!(event.bytes, 1234),
             WorkerData::Framebuffer { .. } => panic!("expected statistics second"),
         }
+    }
+
+    /// A worker that goes silent without closing its connection is given up on after
+    /// [`WORKER_TIMEOUT`], so the collector can free its id.
+    #[tokio::test(start_paused = true)]
+    async fn recv_worker_data_times_out_on_a_silent_worker() {
+        // Keep the worker end alive: dropping it would close the connection and cause an EOF.
+        let (_worker, server) = tokio::io::duplex(1 << 16);
+        let mut collector = Connection::new(server);
+
+        let Err(error) = collector.recv_worker_data(2).await else {
+            panic!("expected a timeout, but received data");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }
