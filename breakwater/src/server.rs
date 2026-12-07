@@ -18,6 +18,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::mpsc,
+    task::JoinSet,
     time::Instant,
 };
 use tokio_stream::wrappers::TcpListenerStream;
@@ -41,6 +42,8 @@ pub struct Server<FB: FrameBuffer> {
     connections_per_ip: HashMap<IpAddr, u64>,
     max_connections_per_ip: Option<u64>,
     parser: ParserImplementation,
+    /// The client connection tasks. Dropping the server aborts them.
+    connections: JoinSet<()>,
 }
 
 impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
@@ -76,6 +79,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
             connections_per_ip: HashMap::new(),
             max_connections_per_ip,
             parser,
+            connections: JoinSet::new(),
         })
     }
 
@@ -103,6 +107,9 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                     }
                 }
             }
+
+            // The JoinSet keeps finished tasks until they are joined, so reap them here
+            while self.connections.try_join_next().is_some() {}
 
             // If you connect via IPv4 you often show up as embedded inside an IPv6 address
             // Extracting the embedded information here, so we get the real (TM) address
@@ -139,6 +146,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
             // parser in the same function.
             match self.parser {
                 ParserImplementation::Original => spawn_connection(
+                    &mut self.connections,
                     stream,
                     ip,
                     OriginalParser::new(fb),
@@ -147,6 +155,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                     connection_dropped_tx,
                 ),
                 ParserImplementation::Refactored => spawn_connection(
+                    &mut self.connections,
                     stream,
                     ip,
                     RefactoredParser::new(fb),
@@ -155,6 +164,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                     connection_dropped_tx,
                 ),
                 ParserImplementation::Simd => spawn_connection(
+                    &mut self.connections,
                     stream,
                     ip,
                     SimdParser::new(fb),
@@ -170,6 +180,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
 }
 
 fn spawn_connection(
+    connections: &mut JoinSet<()>,
     stream: TcpStream,
     ip: IpAddr,
     parser: impl Parser + Send + 'static,
@@ -177,7 +188,7 @@ fn spawn_connection(
     network_buffer_size: usize,
     connection_dropped_tx: Option<mpsc::UnboundedSender<IpAddr>>,
 ) {
-    tokio::spawn(async move {
+    connections.spawn(async move {
         if let Err(error) = handle_connection(
             stream,
             ip,

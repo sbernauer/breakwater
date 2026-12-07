@@ -11,10 +11,16 @@ use breakwater_parser::{
     RefactoredParser, SharedMemoryFrameBuffer, SimdParser,
 };
 use rstest::{fixture, rstest};
-use tokio::sync::mpsc;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::mpsc,
+};
 
 use crate::{
-    cli_args::DEFAULT_NETWORK_BUFFER_SIZE, server::handle_connection, statistics::StatisticsEvent,
+    cli_args::DEFAULT_NETWORK_BUFFER_SIZE,
+    server::{Server, handle_connection},
+    statistics::StatisticsEvent,
     test_helpers::mock_tcp_stream::MockTcpStream,
 };
 
@@ -466,6 +472,49 @@ async fn test_binary_sync_pixels_larger_than_buffer<FB: OriginalParserFrameBuffe
     .await;
 
     assert_eq!(expected, stream.get_output());
+}
+
+#[rstest]
+#[timeout(std::time::Duration::from_secs(5))]
+#[tokio::test]
+async fn test_dropping_server_closes_client_connections(
+    fb: Arc<SharedMemoryFrameBuffer>,
+    statistics_channel: (
+        mpsc::Sender<StatisticsEvent>,
+        mpsc::Receiver<StatisticsEvent>,
+    ),
+) {
+    let (statistics_tx, _statistics_rx) = statistics_channel;
+    // Let the OS pick a free port
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("failed to find a free port");
+
+    let mut server = Server::new(
+        &[addr],
+        fb,
+        statistics_tx,
+        DEFAULT_NETWORK_BUFFER_SIZE,
+        None,
+        ParserImplementation::Original,
+    )
+    .await
+    .expect("failed to start server");
+    let server_task = tokio::spawn(async move { server.start().await });
+
+    // A response proves that the connection task is running
+    let mut client = TcpStream::connect(addr).await.expect("failed to connect");
+    client.write_all(b"SIZE\n").await.unwrap();
+    let mut response = [0; 13];
+    client.read_exact(&mut response).await.unwrap();
+    assert_eq!(&response, b"SIZE 640 480\n");
+
+    server_task.abort();
+    assert!(server_task.await.unwrap_err().is_cancelled());
+
+    // The connection must be closed, otherwise this read blocks until the test times out
+    let mut buf = [0; 1];
+    assert!(matches!(client.read(&mut buf).await, Ok(0) | Err(_)));
 }
 
 async fn assert_returns(parser: ParserImplementation, input: &[u8], expected: &str) {

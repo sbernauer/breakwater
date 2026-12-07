@@ -107,7 +107,8 @@ async fn session_loop(
 ///
 /// The server, stats aggregator and push loop all run as `select!` arms (not detached tasks), so
 /// when the session ends — here, or because the whole worker is cancelled on Ctrl-C — they're all
-/// dropped together. No teardown bookkeeping, no leaked tasks.
+/// dropped together. Dropping the server also aborts its client connections, so none of them keeps
+/// drawing into this session's framebuffer. No teardown bookkeeping, no leaked tasks.
 async fn run_session(
     args: &WorkerCliArgs,
     worker_id: Uuid,
