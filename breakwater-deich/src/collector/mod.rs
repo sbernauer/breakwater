@@ -29,7 +29,7 @@ use color_eyre::eyre::{self, Context};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc},
-    task::spawn_blocking,
+    task::{JoinSet, spawn_blocking},
     time::{MissedTickBehavior, interval, sleep},
 };
 use tracing::{debug, info, warn};
@@ -193,7 +193,8 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
 }
 
 /// Accepts worker connections forever, spawning a handler per connection. Never returns; a failed
-/// accept is logged and retried.
+/// accept is logged and retried. The handlers belong to this future, so aborting its task closes
+/// every worker connection.
 async fn accept_workers(
     listener: TcpListener,
     workers: Workers,
@@ -202,6 +203,8 @@ async fn accept_workers(
     frame_pool: FramePool,
     config: WorkerConfig,
 ) {
+    let mut connections = JoinSet::new();
+
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -212,11 +215,14 @@ async fn accept_workers(
             }
         };
 
+        // The JoinSet keeps finished tasks until they are joined, so reap them here.
+        while connections.try_join_next().is_some() {}
+
         let workers = workers.clone();
         let statistics = statistics.clone();
         let metrics = metrics.clone();
         let frame_pool = frame_pool.clone();
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let result = handle_worker(
                 stream,
                 peer,
