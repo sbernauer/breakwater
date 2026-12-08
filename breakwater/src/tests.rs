@@ -486,12 +486,8 @@ async fn test_dropping_server_closes_client_connections(
 ) {
     let (statistics_tx, _statistics_rx) = statistics_channel;
     // Let the OS pick a free port
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("failed to find a free port");
-
     let mut server = Server::new(
-        &[addr],
+        &["127.0.0.1:0"],
         fb,
         statistics_tx,
         DEFAULT_NETWORK_BUFFER_SIZE,
@@ -500,6 +496,7 @@ async fn test_dropping_server_closes_client_connections(
     )
     .await
     .expect("failed to start server");
+    let addr = server.local_addrs().expect("failed to get server address")[0];
     let server_task = tokio::spawn(async move { server.start().await });
 
     // A response proves that the connection task is running

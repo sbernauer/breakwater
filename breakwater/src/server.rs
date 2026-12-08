@@ -89,6 +89,15 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
         })
     }
 
+    /// The addresses the server listens on, e.g. to find out which port the OS picked for port 0.
+    #[cfg(test)]
+    pub(crate) fn local_addrs(&self) -> io::Result<Vec<std::net::SocketAddr>> {
+        self.incoming_connections
+            .iter()
+            .map(|listener| listener.as_ref().local_addr())
+            .collect()
+    }
+
     pub async fn start(&mut self) -> eyre::Result<()> {
         let (connection_dropped_tx, mut connection_dropped_rx) =
             mpsc::unbounded_channel::<IpAddr>();
