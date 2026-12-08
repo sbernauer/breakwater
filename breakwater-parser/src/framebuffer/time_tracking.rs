@@ -87,9 +87,11 @@ impl FrameBuffer for TimeTrackingFrameBuffer {
     fn current_ts(&self) -> u64 {
         let ns_since_unix_epoch = get_current_ns_since_unix_epoch();
         // `saturating_sub` guards against a worker whose clock trails the collector's epoch
-        // slightly; `.min` clamps the ~12.7 day range.
+        // slightly. The lower bound keeps such writes (and those in the first µs) from getting
+        // timestamp 0, which means "never written", so they still win over never-written pixels.
+        // The upper bound clamps the ~12.7 day range.
         (ns_since_unix_epoch.saturating_sub(self.epoch_ns_since_unix_epoch) / 1_000)
-            .min(TIMESTAMP_MAX)
+            .clamp(1, TIMESTAMP_MAX)
     }
 }
 
@@ -144,4 +146,17 @@ pub fn pixels_as_bytes_mut(pixels: &mut [TimeTrackingPixel]) -> &mut [u8] {
     // SAFETY: `TimeTrackingPixel` is `repr(transparent)` over a `u64` (all bit patterns valid), so
     // its bytes are a valid `[u8]` of the same lifetime and exclusive borrow.
     unsafe { std::slice::from_raw_parts_mut(ptr, len) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A write from a worker whose clock trails the collector's epoch must not get timestamp 0
+    /// ("never written"), or it could never replace a never-written pixel.
+    #[test]
+    fn current_ts_is_never_zero() {
+        let fb = TimeTrackingFrameBuffer::new(1, 1, u64::MAX);
+        assert_eq!(fb.current_ts(), 1);
+    }
 }
