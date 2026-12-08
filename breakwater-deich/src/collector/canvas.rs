@@ -1,11 +1,14 @@
 //! The long-term merged canvas.
 //!
 //! Every pixel keeps its full write timestamp (the high bits of [`TimeTrackingPixel`]), set by the
-//! worker relative to the shared epoch. Merging is therefore exact last-write-wins per pixel — and,
-//! crucially, *commutative*: merge order doesn't matter, so the collector can fold each worker's
-//! latest framebuffer in whenever it arrives without any frame numbering or windowing. A
-//! never-written pixel has timestamp `0` (the oldest possible), so a blank or restarted worker's
-//! frame can never clobber live content, and the canvas keeps its contents across traffic gaps.
+//! worker relative to the shared epoch. Merging is therefore last-write-wins per pixel, and merge
+//! order doesn't matter, so the collector can fold each worker's latest framebuffer in whenever it
+//! arrives without any frame numbering or windowing. The one exception is two writes with the same
+//! timestamp: the frame merged first wins, so it depends on the (`HashMap`) order the collector
+//! takes the frames in. That's fine, as such writes are closer together than the workers' clocks
+//! are in sync anyway. A never-written pixel has timestamp `0` (the oldest possible), so a blank or
+//! restarted worker's frame can never clobber live content, and the canvas keeps its contents
+//! across traffic gaps.
 
 use std::sync::Arc;
 
@@ -28,7 +31,8 @@ impl Canvas {
         }
     }
 
-    /// Folds `frame` in, keeping for each pixel whichever write has the larger timestamp.
+    /// Folds `frame` in, keeping for each pixel whichever write has the larger timestamp. On a tie
+    /// the canvas keeps its pixel.
     pub fn merge(&mut self, frame: &[TimeTrackingPixel]) {
         for (canvas_pixel, &frame_pixel) in self.pixels.iter_mut().zip(frame) {
             if frame_pixel.timestamp() > canvas_pixel.timestamp() {

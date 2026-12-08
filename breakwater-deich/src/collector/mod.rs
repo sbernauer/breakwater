@@ -2,10 +2,10 @@
 //! fixed render cadence merges the new ones into a long-term [`Canvas`] that the sinks display.
 //!
 //! There is no frame numbering, window or shared schedule. Because the canvas merges by absolute
-//! per-pixel timestamp (last-write-wins, which is *commutative*) and each worker sends a *full*
-//! framebuffer that supersedes its earlier ones, the collector can simply keep only the newest frame
-//! per worker and fold it in once on the next render tick — order and arrival timing don't matter.
-//! See [`Canvas`] for the correctness argument.
+//! per-pixel timestamp (last-write-wins) and each worker sends a *full* framebuffer that supersedes
+//! its earlier ones, the collector can simply keep only the newest frame per worker and fold it in
+//! once on the next render tick — order and arrival timing don't matter. See [`Canvas`] for the
+//! correctness argument and its one exception, writes with the same timestamp.
 
 pub mod canvas;
 pub mod stats;

@@ -62,7 +62,7 @@ pub const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 /// replies to the hello at once, so a longer wait means the collector or the path to it is dead
 /// (e.g. its host lost power after accepting the connection, so no FIN or RST ever arrives). The
 /// worker then reconnects instead of waiting forever.
-const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Messages the collector sends to a worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
