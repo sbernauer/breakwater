@@ -6,6 +6,14 @@ members = [
     "breakwater-parser-c-bindings",
     "breakwater-deich",
 ]
+# Excludes breakwater-deich: it enables `breakwater-parser/time-tracking`, which conflicts with
+# `alpha` and `binary-sync-pixels`. Build it with `-p breakwater-deich`.
+default-members = [
+    "breakwater-parser",
+    "breakwater",
+    "breakwater-egui-overlay",
+    "breakwater-parser-c-bindings",
+]
 resolver = "2"
 
 [workspace.package]
