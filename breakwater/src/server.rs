@@ -111,13 +111,20 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
             // The JoinSet keeps finished tasks until they are joined, so reap them here
             while self.connections.try_join_next().is_some() {}
 
-            // If you connect via IPv4 you often show up as embedded inside an IPv6 address
-            // Extracting the embedded information here, so we get the real (TM) address
-            let ip = stream
-                .peer_addr()
-                .context("failed to get ip from socket")?
-                .ip()
-                .to_canonical();
+            let ip = match stream.peer_addr() {
+                // If you connect via IPv4 you often show up as embedded inside an IPv6 address
+                // Extracting the embedded information here, so we get the real (TM) address
+                Ok(addr) => addr.ip().to_canonical(),
+                // E.g. the client already reset the connection, so there is nothing left to serve.
+                // Only log at debug level, as clients can trigger this at will.
+                Err(err) => {
+                    tracing::debug!(
+                        ?err,
+                        "failed to get ip of new client connection, dropping it"
+                    );
+                    continue;
+                }
+            };
 
             if let Some(limit) = self.max_connections_per_ip {
                 let current_connections = self.connections_per_ip.entry(ip).or_default();
