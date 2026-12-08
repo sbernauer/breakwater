@@ -2,6 +2,7 @@ use std::{
     cmp::min,
     collections::{HashMap, hash_map::Entry},
     fmt::{Debug, Display},
+    io,
     net::IpAddr,
     sync::Arc,
     time::Duration,
@@ -19,7 +20,7 @@ use tokio::{
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::mpsc,
     task::JoinSet,
-    time::Instant,
+    time::{Instant, sleep},
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tracing::instrument;
@@ -33,6 +34,11 @@ const CONNECTION_DENIED_TEXT: &[u8] = b"Connection denied as connection limit is
 
 // Every client connection spawns a new thread, so we need to limit the number of stat events we send
 const STATISTICS_REPORT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Pause after a failed accept, e.g. when we are out of file descriptors. The pending connection
+/// stays in the backlog and `accept` fails again at once, so without a pause the loop would spin and
+/// flood the log. It's short, so file descriptors freed by leaving clients are used again quickly.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 pub struct Server<FB: FrameBuffer> {
     incoming_connections: SelectAll<TcpListenerStream>,
@@ -91,8 +97,23 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
         while let Some(connection) = self.incoming_connections.next().await {
             let mut stream = match connection {
                 Ok(connection) => connection,
+                // Only this connection failed (e.g. the client reset it before we accepted it), so
+                // the next one can be accepted right away. Only log at debug level, as clients can
+                // trigger this at will.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    tracing::debug!(?err, "failed to accept new client connection");
+                    continue;
+                }
                 Err(err) => {
                     tracing::error!(?err, "failed to accept new client connection");
+                    sleep(ACCEPT_ERROR_BACKOFF).await;
                     continue;
                 }
             };

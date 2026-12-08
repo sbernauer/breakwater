@@ -18,6 +18,8 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - A client that resets its connection right after connecting no longer stops breakwater from accepting new connections ([#97]).
+- When accepting a connection fails, e.g. because breakwater ran out of file descriptors, it now pauses for 100 ms before trying again ([#97]).
+  Previously it retried at once, which kept a CPU core busy and flooded the log.
 
 ## [0.23.0] - 2026-11-02
 
