@@ -76,8 +76,9 @@ pub struct CollectorCliArgs {
     /// We recommend `<hostname or IP>:<port>`, e.g. `pixelflut.example.com:1234`, `1.2.3.4:1234`
     /// or `[2001:db8::1]:1234`. The value is only ever displayed, so anything goes.
     ///
-    /// You have to provide the endpoint, as it's typically behind an virtual IP or some other
-    /// network setup breakwater-deich doesn't know about,
+    /// breakwater-deich can't detect the endpoint itself, as it's typically behind a virtual IP or
+    /// some other network setup it doesn't know about. Without this option, spectators are shown
+    /// no endpoint.
     #[clap(long = "advertised-endpoint", value_name = "HOST:PORT")]
     pub advertised_endpoints: Vec<String>,
 
