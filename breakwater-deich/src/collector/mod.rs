@@ -279,6 +279,9 @@ async fn handle_worker(
     )
     .await;
 
+    // Before deregistering: until then no new connection with this id can register and create the
+    // series again, which this would remove.
+    metrics.forget(worker_id);
     deregister(workers, worker_id, peer);
     // Drop this worker's baseline so its next session accumulates from zero; its already-folded
     // grand totals stay.

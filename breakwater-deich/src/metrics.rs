@@ -140,6 +140,16 @@ impl CollectorMetrics {
         }
     }
 
+    /// Removes this worker's per-label histograms, so a disconnected worker leaves no stale series
+    /// behind. A worker without a persistent id gets a new one on every restart, so its series
+    /// would otherwise pile up.
+    pub fn forget(&self, worker_id: Uuid) {
+        let label = worker_id.to_string();
+        // This only fails if the worker never got its series, e.g. as sending its config failed
+        let _ = self.frame_recv.remove_label_values(&[&label]);
+        let _ = self.frame_latency.remove_label_values(&[&label]);
+    }
+
     pub fn ingress_bytes_total(&self) -> u64 {
         self.ingress_bytes.get()
     }
