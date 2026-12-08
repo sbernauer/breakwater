@@ -58,6 +58,12 @@ const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 /// handshake, so a connection that never says hello is closed instead of holding a socket forever.
 pub const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest a worker waits for the collector's [`CollectorMessage::Config`]. The collector
+/// replies to the hello at once, so a longer wait means the collector or the path to it is dead
+/// (e.g. its host lost power after accepting the connection, so no FIN or RST ever arrives). The
+/// worker then reconnects instead of waiting forever.
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Messages the collector sends to a worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CollectorMessage {
@@ -291,18 +297,37 @@ async fn with_worker_timeout<T>(future: impl Future<Output = io::Result<T>>) -> 
 }
 
 /// Worker side: connect to the collector, announce ourselves with `worker_id`, and read the config
-/// the collector replies with.
+/// the collector replies with. Fails with [`io::ErrorKind::TimedOut`] if the config doesn't arrive
+/// within [`CONFIG_TIMEOUT`].
 pub async fn connect(
     collector_address: SocketAddr,
     worker_id: Uuid,
 ) -> io::Result<(Connection<TcpStream>, WorkerConfig)> {
-    let mut connection = Connection::new(TcpStream::connect(collector_address).await?);
-    connection.send_magic().await?;
-    connection
-        .send_message(&WorkerMessage::Hello { worker_id })
-        .await?;
+    handshake(TcpStream::connect(collector_address).await?, worker_id).await
+}
 
-    let CollectorMessage::Config(config) = connection.recv_message().await?;
+/// Worker side of the handshake, the counterpart of [`accept`].
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    worker_id: Uuid,
+) -> io::Result<(Connection<S>, WorkerConfig)> {
+    let mut connection = Connection::new(stream);
+    let handshake = async {
+        connection.send_magic().await?;
+        connection
+            .send_message(&WorkerMessage::Hello { worker_id })
+            .await?;
+
+        let CollectorMessage::Config(config) = connection.recv_message().await?;
+        Ok::<_, io::Error>(config)
+    };
+    let config = timeout(CONFIG_TIMEOUT, handshake).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("collector sent no config within {CONFIG_TIMEOUT:?}"),
+        )
+    })??;
+
     Ok((connection, config))
 }
 
@@ -391,6 +416,19 @@ mod tests {
 
         let Err(error) = accept(server).await else {
             panic!("expected a timeout, but the handshake succeeded");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A worker whose collector never sends its config gives up after [`CONFIG_TIMEOUT`], so it can
+    /// reconnect instead of waiting forever.
+    #[tokio::test(start_paused = true)]
+    async fn handshake_times_out_without_config() {
+        // Keep the collector end alive: dropping it would close the connection and cause an EOF.
+        let (client, _collector) = tokio::io::duplex(1 << 16);
+
+        let Err(error) = handshake(client, Uuid::new_v4()).await else {
+            panic!("expected a timeout, but received a config");
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
