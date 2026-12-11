@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Pixelflut viewer</title>
+  <link rel="stylesheet" href="style.css" />
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <div class="app">
+    <!-- ---------- Player ---------- -->
+    <div class="player" id="player" tabindex="0">
+      <canvas id="canvas"></canvas>
+      <div id="coord-readout"></div>
+
+      <div id="unsupported" hidden>
+        <strong>Your browser can't show the canvas</strong>
+        It does not support <code>DecompressionStream</code>, which we use to unpack the frames.
+        We need to compress the frames to keep the traffic at somewhat manageable levels.
+        Please use a more modern browser, e.g. Chrome/Edge 80+, Firefox 113+ or Safari 16.4+.
+      </div>
+
+      <div id="conn-status" class="show">Connecting…</div>
+      <div id="fps">connecting…</div>
+
+      <div class="controls">
+        <span class="title">Pixelflut canvas (breakwater)</span>
+        <span class="hint">Click a pixel to copy its <code>PX</code> command</span>
+        <span class="spacer"></span>
+        <button class="icon-btn" id="download" title="Download the current frame as PNG" aria-label="Download the current frame as PNG">
+          <svg viewBox="0 0 24 24"><path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/></svg>
+        </button>
+        <button class="icon-btn" id="fullscreen" title="Fullscreen" aria-label="Fullscreen">
+          <svg id="fs-enter" viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
+          <svg id="fs-exit" viewBox="0 0 24 24" style="display:none"><path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- ---------- Sidebar ---------- -->
+    <aside class="sidebar">
+      <section class="endpoints">
+        <h2>Connect</h2>
+        <ul class="endpoint-list" id="endpoints">
+          <li class="empty">…</li>
+        </ul>
+
+        <h2 class="view-head">View</h2>
+        <ul class="endpoint-list">
+          <li id="view-url">…</li>
+        </ul>
+      </section>
+
+      <section class="overlay-controls">
+        <label class="toggle">
+          <input type="checkbox" id="toggle-coords" checked />
+          <span>Show cursor coordinates</span>
+        </label>
+      </section>
+
+      <section class="stats">
+        <h2>Stats</h2>
+        <div class="stat-grid">
+          <div class="stat">
+            <div class="label">Unique IPs</div>
+            <div class="value" id="st-ips">—</div>
+            <div class="sub" id="st-ips-split">—</div>
+          </div>
+          <div class="stat">
+            <div class="label">Traffic</div>
+            <div class="value" id="st-traffic">—</div>
+          </div>
+          <div class="stat">
+            <div class="label">Total</div>
+            <div class="value" id="st-total">—</div>
+          </div>
+          <div class="stat">
+            <div class="label">Connections</div>
+            <div class="value" id="st-conns">—</div>
+          </div>
+          <div class="stat">
+            <div class="label">Resolution</div>
+            <div class="value" id="st-res">—</div>
+          </div>
+          <div class="stat">
+            <div class="label">Your FPS</div>
+            <div class="value" id="st-fps">—</div>
+          </div>
+        </div>
+
+        <div class="top-head">
+          <h3 class="subhead">Top <span id="top-sort-label">traffic</span></h3>
+          <div class="seg" role="group" aria-label="Rank top clients by">
+            <button type="button" class="seg-btn active" data-mode="traffic">Traffic</button>
+            <button type="button" class="seg-btn" data-mode="total">Total</button>
+            <button type="button" class="seg-btn" data-mode="denied">Denied</button>
+          </div>
+        </div>
+        <ol class="top-list" id="top-traffic">
+          <li class="empty">waiting for data…</li>
+        </ol>
+      </section>
+
+      <section class="chat">
+        <h2>Chat</h2>
+        <div class="chat-scroll">
+          <div class="chat-messages" id="chat-messages"></div>
+          <button type="button" class="chat-jump" id="chat-jump" hidden>↓ Jump to latest</button>
+        </div>
+        <form class="chat-input" id="chat-form" autocomplete="off">
+          <input id="chat-name" placeholder="Your name" maxlength="20" />
+          <div class="chat-send-row">
+            <input id="chat-text" placeholder="Say something…" maxlength="256" />
+            <button type="submit">Send</button>
+          </div>
+        </form>
+      </section>
+    </aside>
+  </div>
+</body>
+</html>

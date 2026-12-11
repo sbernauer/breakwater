@@ -8,7 +8,7 @@ use axum::{
         ConnectInfo, State, WebSocketUpgrade,
         ws::{Message, Utf8Bytes, WebSocket},
     },
-    response::{Html, Response},
+    response::Response,
 };
 use futures::{SinkExt, StreamExt, stream::SplitSink};
 use tokio::{sync::broadcast, time::Instant};
@@ -31,9 +31,36 @@ const CHAT_RATE_LIMIT_WINDOW: Duration = Duration::from_mins(1);
 /// clients that only briefly went away, as we close the websocket while a browser tab is hidden.
 const CHAT_HISTORY_LEN: usize = 100;
 
-pub async fn index() -> Html<&'static str> {
-    include_str!("index.html").into()
-}
+/// Content type for JavaScript. Browsers refuse to run module scripts and workers that are served
+/// as anything else.
+const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
+
+/// The files making up the web UI, embedded into the binary, as `(path, content type, body)`.
+///
+/// Note: If you add a file to the `frontend` directory, please also add it here.
+pub const FRONTEND_FILES: &[(&str, &str, &str)] = &[
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_str!("frontend/index.html"),
+    ),
+    (
+        "/style.css",
+        "text/css; charset=utf-8",
+        include_str!("frontend/style.css"),
+    ),
+    ("/main.js", JAVASCRIPT, include_str!("frontend/main.js")),
+    (
+        "/frame-worker.js",
+        JAVASCRIPT,
+        include_str!("frontend/frame-worker.js"),
+    ),
+    (
+        "/decode-worker.js",
+        JAVASCRIPT,
+        include_str!("frontend/decode-worker.js"),
+    ),
+];
 
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
