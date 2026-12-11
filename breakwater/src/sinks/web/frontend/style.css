@@ -1,0 +1,448 @@
+:root {
+  --bg: #0f0f0f;
+  --panel: #1a1a1a;
+  --panel-2: #212121;
+  --border: #303030;
+  --text: #f1f1f1;
+  --text-dim: #aaa;
+  --accent: #3ea6ff;
+  --live: #ff4444;
+  --sidebar-w: 380px;
+}
+
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Roboto", system-ui, -apple-system, Segoe UI, sans-serif;
+  overflow: hidden;
+}
+
+.app {
+  display: grid;
+  grid-template-columns: 1fr var(--sidebar-w);
+  height: 100vh;
+}
+
+/* ---------- Player ---------- */
+.player {
+  position: relative;
+  background: #000;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+#canvas {
+  width: 100%;
+  height: 100%;
+  /* Scale to fill the player area in both directions, preserving aspect ratio (letterboxed) */
+  object-fit: contain;
+  /* Keep pixel art crisp instead of blurry when scaled up */
+  image-rendering: pixelated;
+}
+
+#fps {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  font: 13px/1.2 monospace;
+  color: #0f0;
+  background: rgba(0, 0, 0, .45);
+  padding: 4px 8px;
+  border-radius: 4px;
+  user-select: none;
+}
+
+/* Connection-state pill (top-left of the player). Hidden while connected; shown with a pulsing
+   dot while (re)connecting, so a dropped websocket is obvious — important on flaky mobile links
+   where the canvas would otherwise just silently freeze on its last frame. */
+#conn-status {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  display: none;
+  align-items: center;
+  gap: 7px;
+  font: 13px/1.2 system-ui, -apple-system, sans-serif;
+  color: #fff;
+  background: rgba(0, 0, 0, .55);
+  padding: 5px 10px;
+  border-radius: 4px;
+  user-select: none;
+}
+#conn-status.show { display: inline-flex; }
+#conn-status::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--live);
+  animation: conn-pulse 1s ease-in-out infinite;
+}
+@keyframes conn-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
+
+/* Shown instead of the canvas in case the browser can't decompress our frames */
+#unsupported {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 20;
+  max-width: min(32em, calc(100% - 32px));
+  padding: 16px 20px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: center;
+}
+#unsupported strong { display: block; margin-bottom: 6px; font-size: 15px; }
+#unsupported code { font-family: monospace; }
+
+#coord-readout {
+  position: fixed;
+  z-index: 10;
+  pointer-events: none;
+  display: none;
+  font: 12px/1 monospace;
+  color: #fff;
+  background: rgba(0, 0, 0, .7);
+  padding: 3px 6px;
+  border-radius: 4px;
+}
+
+.controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  background: linear-gradient(to top, rgba(0, 0, 0, .65), rgba(0, 0, 0, 0));
+  opacity: 0;
+  transition: opacity .2s;
+}
+.player:hover .controls,
+.player:focus-within .controls { opacity: 1; }
+
+.controls .title { font-size: 14px; font-weight: 500; }
+.controls .hint { font-size: 12px; color: var(--text-dim); }
+.controls .hint code { font-family: monospace; }
+.controls .spacer { flex: 1; }
+.icon-btn {
+  background: none;
+  border: none;
+  color: #fff;
+  cursor: pointer;
+  padding: 6px;
+  border-radius: 4px;
+  line-height: 0;
+  display: inline-flex;
+}
+.icon-btn:hover { background: rgba(255, 255, 255, .15); }
+.icon-btn svg { width: 22px; height: 22px; fill: currentColor; }
+
+/* ---------- Sidebar ---------- */
+.sidebar {
+  display: grid;
+  /* `minmax(220px, 1fr)` keeps the chat usable: on tall screens it fills the leftover space
+     (and `.chat-messages` scrolls internally); on short screens it stops shrinking at 220px so
+     the sections above (connect/stats) no longer get squeezed off-screen — instead the whole
+     sidebar overflows and `overflow-y: auto` makes every section reachable by scrolling. */
+  grid-template-rows: auto auto auto minmax(440px, 1fr);
+  /* Pin the single column to the panel width (`minmax(0, …)` lets it shrink below its content's
+     intrinsic size) so wide content — e.g. a long IPv6 endpoint set to `white-space: nowrap` —
+     gets ellipsized inside the panel instead of widening it and being clipped on the right. */
+  grid-template-columns: minmax(0, 1fr);
+  min-height: 0;
+  /* Vertical scroll only — `overflow-x: hidden` stops a stray nowrap element (e.g. a long IP)
+     or the scrollbar gutter from triggering an annoying little horizontal scroll. */
+  overflow: hidden auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+}
+
+.overlay-controls {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+.toggle input { cursor: pointer; accent-color: var(--accent); }
+
+.endpoints,
+.stats {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.endpoint-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.endpoint-list li {
+  font-family: monospace;
+  font-size: 13px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 9px;
+  /* Wrap long endpoints (e.g. IPv6 addresses) across lines instead of truncating them, so the
+     full address is always readable. `anywhere` lets the break fall mid-token when needed. */
+  overflow-wrap: anywhere;
+}
+.endpoint-list .empty { color: var(--text-dim); font-style: italic; }
+/* Click-to-copy affordance for endpoints. The transient `.copied` flash overlays a small badge
+   on the right; it covers the tail of a (wrapped) address only for ~1s, which is acceptable. */
+.endpoint-list li.copyable { cursor: pointer; position: relative; }
+.endpoint-list li.copyable:hover { border-color: var(--accent); }
+.endpoint-list li.copied::after {
+  content: "copied ✓";
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  transform: translateY(-50%);
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 11px;
+  color: #000;
+  background: var(--accent);
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+.endpoints h2,
+.stats h2,
+.chat h2 {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--text-dim);
+}
+.endpoints .view-head { margin-top: 14px; }
+.stat-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.stat {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.stat .label {
+  font-size: 11px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.stat .value {
+  font-size: 18px;
+  font-weight: 600;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.stat .value small { font-size: 12px; font-weight: 400; color: var(--text-dim); }
+.stat .sub { margin-top: 2px; font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+
+.subhead {
+  margin: 16px 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--text-dim);
+}
+/* Heading row holding the "Top …" title and the traffic/total switch. */
+.top-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 16px 0 8px;
+}
+.top-head .subhead { margin: 0; }
+.seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.seg-btn {
+  background: var(--panel-2);
+  color: var(--text-dim);
+  border: none;
+  padding: 4px 9px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  cursor: pointer;
+}
+.seg-btn + .seg-btn { border-left: 1px solid var(--border); }
+.seg-btn.active { background: var(--accent); color: #000; }
+.top-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.top-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 9px;
+}
+/* `min-width` (instead of a fixed width), as the viewer's own rank can be an arbitrary number */
+.top-list .rank { min-width: 1.2em; color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.top-list .entry { flex: 1; min-width: 0; }
+.top-list .ip {
+  font-family: monospace;
+  overflow-wrap: anywhere;
+}
+.top-list .meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+/* The row belonging to the viewer's own IP address */
+.top-list li.self { border-color: var(--accent); }
+.top-list .you {
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: #000;
+  background: var(--accent);
+}
+.top-list .rate { color: var(--accent); font-weight: 600; }
+.top-list .conns { color: var(--text-dim); }
+.top-list .total { color: var(--text-dim); }
+.top-list .empty { justify-content: center; color: var(--text-dim); font-style: italic; }
+
+/* ---------- Chat ---------- */
+.chat {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 14px 16px 0;
+}
+/* Only exists to position the "jump to latest" button over the bottom of the message list, so
+   that showing the button doesn't reflow the messages. */
+.chat-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.chat-messages {
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+.chat-jump {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .5);
+}
+.chat-jump:hover { border-color: var(--accent); }
+.msg { font-size: 13px; line-height: 1.35; word-wrap: break-word; }
+.msg-head { display: flex; align-items: baseline; gap: 6px; }
+.msg .author { font-weight: 600; }
+.msg-ip { color: var(--text-dim); font-size: 11px; font-family: monospace; }
+.msg-text { word-wrap: break-word; overflow-wrap: anywhere; }
+.msg.system { color: var(--text-dim); font-style: italic; }
+
+.chat-input {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0 14px;
+  border-top: 1px solid var(--border);
+}
+.chat-input input {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  color: var(--text);
+  padding: 8px 14px;
+  font-size: 13px;
+  outline: none;
+}
+.chat-input input:focus { border-color: var(--accent); }
+.chat-send-row {
+  display: flex;
+  gap: 8px;
+}
+.chat-send-row input { flex: 1; min-width: 0; }
+.chat-input button {
+  background: var(--accent);
+  color: #000;
+  border: none;
+  border-radius: 18px;
+  padding: 0 16px;
+  font-weight: 600;
+  font-size: 13px;
+  cursor: pointer;
+}
+.chat-input button:disabled { opacity: .4; cursor: default; }
+
+
+/* ---------- Responsive ---------- */
+@media (max-width: 820px) {
+  .app {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .sidebar { border-left: none; border-top: 1px solid var(--border); }
+}
