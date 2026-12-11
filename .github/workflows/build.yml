@@ -79,24 +79,32 @@ jobs:
       - name: Install NDI SDK
         uses: ./.github/actions/install-ndi
       # We can't use `--all-features`: `time-tracking` is mutually exclusive with `alpha` and
-      # `binary-sync-pixels`. `--all-features`. So we lint explicit, valid feature combinations
-      # instead.
+      # `binary-sync-pixels`. So we lint explicit, valid feature combinations instead.
+      #
+      # breakwater-deich always enables `breakwater/prometheus` and `breakwater-parser/time-tracking`,
+      # and cargo unifies features across all crates it builds in one run. So the other crates are
+      # linted without breakwater-deich (otherwise "no default features" would still have both on,
+      # and `alpha` would not compile), and breakwater-deich is linted on its own.
       - name: Run clippy action to produce annotations (all compatible features)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         uses: actions-rs/clippy-check@v1
         if: env.GITHUB_TOKEN != null
         with:
-          args: --all-targets --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit,vnc,ndi -- -D warnings
+          args: --all-targets --features prometheus,binary-set-pixel,egui,winit,vnc,ndi -- -D warnings
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Run clippy (no default features)
-        run: cargo clippy --all-targets --no-default-features -- -D warnings
+        run: cargo clippy --workspace --exclude breakwater-deich --all-targets --no-default-features -- -D warnings
       - name: Run clippy (all compatible features)
-        run: cargo clippy --all-targets --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit,vnc,ndi -- -D warnings
+        run: cargo clippy --workspace --exclude breakwater-deich --all-targets --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit,vnc,ndi -- -D warnings
       - name: Run clippy on the time-tracking feature (mutually exclusive with alpha and binary-sync-pixels)
-        run: cargo clippy --all-targets --features prometheus,binary-set-pixel,egui,winit,vnc,ndi,time-tracking -- -D warnings
+        run: cargo clippy --workspace --exclude breakwater-deich --all-targets --features prometheus,binary-set-pixel,egui,winit,vnc,ndi,time-tracking -- -D warnings
       - name: Run clippy on the web sink's libdeflate frame compressor
-        run: cargo clippy --all-targets --features web-libdeflate -- -D warnings
+        run: cargo clippy -p breakwater --all-targets --features web-libdeflate -- -D warnings
+      - name: Run clippy on breakwater-deich (no default features)
+        run: cargo clippy -p breakwater-deich --all-targets --no-default-features -- -D warnings
+      - name: Run clippy on breakwater-deich (all features)
+        run: cargo clippy -p breakwater-deich --all-targets --features binary-set-pixel,egui,winit,vnc,ndi,web -- -D warnings
 
   run_rustdoc:
     name: Run RustDoc
@@ -130,28 +138,20 @@ jobs:
         run: sudo apt update && sudo apt install -y libvncserver-dev
       - name: Install NDI SDK
         uses: ./.github/actions/install-ndi
-      - name: Test with all features turned off
-        uses: actions-rs/cargo@v1
-        with:
-          command: test
-          args: --no-default-features --all-targets
-      # We can't use `--all-features`: `time-tracking` is mutually exclusive with `alpha` and
-      # `binary-sync-pixels`. So we test explicit, valid combinations.
-      - name: Test breakwater with all compatible features
-        uses: actions-rs/cargo@v1
-        with:
-          command: test
-          args: --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit,vnc,ndi --all-targets
-      - name: Test breakwater-parser with the time-tracking feature (mutually exclusive with alpha and binary-sync-pixels)
-        uses: actions-rs/cargo@v1
-        with:
-          command: test
-          args: --features prometheus,binary-set-pixel,egui,winit,vnc,ndi,time-tracking --all-targets
+      # Same feature combinations as in run_clippy, see there for why breakwater-deich is tested on
+      # its own.
+      - name: Run tests (no default features)
+        run: cargo test --workspace --exclude breakwater-deich --all-targets --no-default-features
+      - name: Run tests (all compatible features)
+        run: cargo test --workspace --exclude breakwater-deich --all-targets --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit,vnc,ndi
+      - name: Run tests on the time-tracking feature (mutually exclusive with alpha and binary-sync-pixels)
+        run: cargo test --workspace --exclude breakwater-deich --all-targets --features prometheus,binary-set-pixel,egui,winit,vnc,ndi,time-tracking
       - name: Test the web sink's libdeflate frame compressor
-        uses: actions-rs/cargo@v1
-        with:
-          command: test
-          args: --features web-libdeflate --all-targets
+        run: cargo test -p breakwater --all-targets --features web-libdeflate
+      - name: Test breakwater-deich (no default features)
+        run: cargo test -p breakwater-deich --all-targets --no-default-features
+      - name: Test breakwater-deich (all features)
+        run: cargo test -p breakwater-deich --all-targets --features binary-set-pixel,egui,winit,vnc,ndi,web
 
   run_tests_for_feature_combinations:
     name: Run tests for all feature combinations
@@ -213,20 +213,41 @@ jobs:
       #   with:
       #     platform: x64
       #     packages: pkg-config libvncserver-devel
-      - uses: actions-rs/cargo@v1
+      # See run_clippy for why breakwater-deich is built on its own.
+      - name: Build (no default features)
+        uses: actions-rs/cargo@v1
         with:
           command: build
-          args: --target=${{ matrix.target }} --no-default-features
-      - if: runner.os == 'Linux'
+          args: --target=${{ matrix.target }} --workspace --exclude breakwater-deich --no-default-features
+      - name: Build breakwater-deich (no default features)
+        uses: actions-rs/cargo@v1
+        with:
+          command: build
+          args: --target=${{ matrix.target }} -p breakwater-deich --no-default-features
+      - name: Build on Linux (all compatible features)
+        if: runner.os == 'Linux'
         uses: actions-rs/cargo@v1
         with:
           command: build
           # ndi-sdk-sys (behind the ndi features) only supports Linux x86 (no aarch64) so far.
           # We already run the tests on x86 Linux with all features above.
-          args: --target=${{ matrix.target }} --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit,vnc
-      # I couldn't get pkg-config to work on macOS and Windows, so we omit the vnc and ndi feature
-      - if: runner.os == 'macOS' || runner.os == 'Windows'
+          args: --target=${{ matrix.target }} --workspace --exclude breakwater-deich --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit,vnc
+      - name: Build breakwater-deich on Linux (all compatible features)
+        if: runner.os == 'Linux'
         uses: actions-rs/cargo@v1
         with:
           command: build
-          args: --target=${{ matrix.target }} --no-default-features --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit
+          args: --target=${{ matrix.target }} -p breakwater-deich --features binary-set-pixel,egui,winit,vnc,web
+      # I couldn't get pkg-config to work on macOS and Windows, so we omit the vnc and ndi feature
+      - name: Build on Windows/MacOS (all compatible features)
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        uses: actions-rs/cargo@v1
+        with:
+          command: build
+          args: --target=${{ matrix.target }} --workspace --exclude breakwater-deich --no-default-features --features prometheus,alpha,binary-set-pixel,binary-sync-pixels,egui,winit
+      - name: Build breakwater-deich on Windows/MacOS (all compatible features)
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        uses: actions-rs/cargo@v1
+        with:
+          command: build
+          args: --target=${{ matrix.target }} -p breakwater-deich --no-default-features --features binary-set-pixel,egui,winit
