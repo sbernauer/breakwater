@@ -2,7 +2,7 @@
 // and its controls (fullscreen, PNG download).
 
 import { on, onConnectionChange } from "./connection.js";
-import { copyText, wsUrl } from "./util.js";
+import { copyText, loadSetting, saveSetting, wsUrl } from "./util.js";
 
 // =====================================================================
 // Live canvas stream (real)
@@ -201,7 +201,7 @@ function saveSnapshot(blob) {
 // Cursor coordinate + color readout (on by default)
 // =====================================================================
 // Restore the saved preference (defaults to on when never set).
-let showCoords = localStorage.getItem("showCoords") !== "false";
+let showCoords = loadSetting("showCoords") !== "false";
 let cursorX = null; // last cursor position over the player, in client coordinates
 let cursorY = null;
 const coordReadout = document.getElementById("coord-readout");
@@ -212,7 +212,7 @@ const toggleCoordsEl = document.getElementById("toggle-coords");
 toggleCoordsEl.checked = showCoords;
 toggleCoordsEl.addEventListener("change", (e) => {
   showCoords = e.target.checked;
-  localStorage.setItem("showCoords", showCoords);
+  saveSetting("showCoords", showCoords);
   updateCoordReadout();
 });
 

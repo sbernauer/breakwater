@@ -14,6 +14,23 @@ export function fmtSI(n, unit) {
   return `${value} <small>${prefixes[i]}${unit}</small>`;
 }
 
+// Read and write the viewer's preferences. `localStorage` throws when the browser blocks storage,
+// e.g. when all cookies are blocked; then the preferences just aren't remembered across reloads,
+// instead of the exception stopping the rest of the page from loading.
+export function loadSetting(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch (e) {
+    return null;
+  }
+}
+
+export function saveSetting(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (e) { /* not remembered, see `loadSetting` */ }
+}
+
 // Copy `text` to the clipboard. The async Clipboard API only works in secure contexts (https or
 // localhost); breakwater is often viewed over plain http on a LAN, so fall back to the legacy
 // textarea + execCommand path there. Returns whether the copy succeeded.

@@ -2,7 +2,7 @@
 // them about once a second.
 
 import { on } from "./connection.js";
-import { fmtSI } from "./util.js";
+import { fmtSI, loadSetting, saveSetting } from "./util.js";
 
 const stIps = document.getElementById("st-ips");
 const stIpsSplit = document.getElementById("st-ips-split");
@@ -34,9 +34,8 @@ function updateStats(s) {
 // cached so toggling re-renders the list immediately instead of waiting for the next (~1/s)
 // stats message.
 const TOP_SORT_MODES = ["traffic", "total", "denied"];
-let topSortMode = TOP_SORT_MODES.includes(localStorage.getItem("topSortMode"))
-  ? localStorage.getItem("topSortMode")
-  : "traffic";
+const savedTopSortMode = loadSetting("topSortMode");
+let topSortMode = TOP_SORT_MODES.includes(savedTopSortMode) ? savedTopSortMode : "traffic";
 let latestStats = null;
 // The IP address the server sees us as, so we can point out our own traffic. Sent in `hello`.
 let yourIp = null;
@@ -127,7 +126,7 @@ function applyTopSortMode() {
 segBtns.forEach((btn) => {
   btn.addEventListener("click", () => {
     topSortMode = btn.dataset.mode;
-    localStorage.setItem("topSortMode", topSortMode);
+    saveSetting("topSortMode", topSortMode);
     applyTopSortMode();
     renderTopList();
   });

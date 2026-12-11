@@ -1,6 +1,7 @@
 // The chat in the sidebar.
 
 import { on, onConnectionChange, send } from "./connection.js";
+import { loadSetting, saveSetting } from "./util.js";
 
 const chatMessages = document.getElementById("chat-messages");
 const chatJump = document.getElementById("chat-jump");
@@ -59,9 +60,9 @@ chatJump.addEventListener("click", () => {
 let maxChatMessages = 100;
 
 // Remember the chosen name across reloads; it can be changed at any time.
-chatName.value = localStorage.getItem("chatName") || "";
+chatName.value = loadSetting("chatName") || "";
 chatName.addEventListener("input", () => {
-  localStorage.setItem("chatName", chatName.value.trim());
+  saveSetting("chatName", chatName.value.trim());
 });
 
 function addMessage(author, text, system = false, ip = null) {
