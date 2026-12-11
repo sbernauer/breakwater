@@ -25,9 +25,6 @@ let canvasWidth = 0;
 let canvasHeight = 0;
 let canvasHandedOver = false;
 
-// Whether the page currently shows the canvas at all, see `setCanvasShown`.
-let canvasShown = true;
-
 // Connection-state pill, shown while either websocket is down. `everConnected` distinguishes the
 // first connect ("Connecting…") from a later drop ("Reconnecting…").
 const connStatusEl = document.getElementById("conn-status");
@@ -105,17 +102,9 @@ function startFrameWorker() {
 // again. Nothing is composited for a hidden tab anyway, while the server happily keeps pushing a
 // few hundred Mbit/s at us. Closing also drops our frame subscription on the server, which stops
 // compressing frames entirely once the last viewer is gone.
-function updatePaused() {
-  frameWorker?.postMessage({ type: "paused", paused: document.hidden || !canvasShown });
-}
-document.addEventListener("visibilitychange", updatePaused);
-
-// For views that hide the canvas (e.g. other tabs), so that we don't receive frames - and the
-// server doesn't compress them - while nobody looks at them.
-export function setCanvasShown(shown) {
-  canvasShown = shown;
-  updatePaused();
-}
+document.addEventListener("visibilitychange", () => {
+  frameWorker?.postMessage({ type: "paused", paused: document.hidden });
+});
 
 // Decompressing the frames needs the Compression Streams API, and we hand the canvas to a
 // worker to keep the frame path off the main thread. Without either we can't show a single

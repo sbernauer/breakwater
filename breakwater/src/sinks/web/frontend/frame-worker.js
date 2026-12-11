@@ -11,7 +11,7 @@
 let socket = null;
 let socketUrl = null;
 let reconnectTimer = null;
-let paused = false;      // set while the page doesn't show the canvas, e.g. while it is hidden
+let paused = false;      // set while the page is hidden
 
 let offscreen = null;
 let ctx = null;
