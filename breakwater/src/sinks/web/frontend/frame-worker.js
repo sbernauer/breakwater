@@ -48,28 +48,40 @@ let nextJobId = 1;
 
 function createPool() {
   for (let slot = 0; slot < POOL_SIZE; slot++) {
-    // Relative to this worker's own URL.
-    const worker = new Worker("decode-worker.js");
-    worker.onmessage = ({ data }) => {
-      const job = pendingJobs.get(data.id);
-      if (job) {
-        pendingJobs.delete(data.id);
-        job.resolve(data);
-      }
-    };
-    // A dead worker must not leave `decodeFrameInto` awaiting forever - that would wedge the
-    // decode loop and freeze the canvas on its last frame.
-    worker.onerror = () => {
-      for (const [id, job] of pendingJobs) {
-        if (job.slot === slot) {
-          pendingJobs.delete(id);
-          job.resolve({ id, ok: false, error: "decode worker crashed" });
-        }
-      }
-    };
-    pool.push(worker);
+    pool.push(spawnDecodeWorker(slot));
     spareBuffers.push(null);
   }
+}
+
+function spawnDecodeWorker(slot) {
+  // Relative to this worker's own URL.
+  const worker = new Worker("decode-worker.js");
+  worker.onmessage = ({ data }) => {
+    const job = pendingJobs.get(data.id);
+    if (job) {
+      pendingJobs.delete(data.id);
+      job.resolve(data);
+    }
+  };
+  // A dead worker must not leave `decodeFrameInto` awaiting forever - that would wedge the
+  // decode loop and freeze the canvas on its last frame. The same goes for a worker whose script
+  // failed to load, e.g. because the server was restarting: it reports that once and then
+  // silently swallows every job we post to it. So we replace a failed worker, after a second, so
+  // that a server which is down doesn't get a request storm.
+  worker.onerror = () => {
+    for (const [id, job] of pendingJobs) {
+      if (job.slot === slot) {
+        pendingJobs.delete(id);
+        job.resolve({ id, ok: false, error: "decode worker crashed" });
+      }
+    }
+    worker.terminate();
+    pool[slot] = null;
+    setTimeout(() => {
+      pool[slot] = spawnDecodeWorker(slot);
+    }, 1000);
+  };
+  return worker;
 }
 
 // A frame arrives as several zlib-compressed chunks packed into one message, so the server can
@@ -80,6 +92,12 @@ function createPool() {
 // Decompressing each chunk and concatenating the output in order reproduces the full RGBA
 // framebuffer, which ends up in `dest` (the ImageData backing store).
 async function decodeFrameInto(buffer, dest) {
+  // A decode worker is being replaced, see `spawnDecodeWorker`. Drop the frame rather than
+  // dispatching a job that nobody would answer; the replacement is there within a second.
+  if (pool.includes(null)) {
+    throw new Error("a decode worker is restarting");
+  }
+
   const header = new DataView(buffer);
   const chunkCount = buffer.byteLength >= 4 ? header.getUint32(0, true) : 0;
   const headerLen = (1 + chunkCount) * 4;
@@ -181,7 +199,8 @@ async function pump() {
         framesDrawn++;
         reportCursor();
       } catch (err) {
-        // Ignore a corrupt/partial frame and wait for the next one.
+        // Ignore a frame we can't decode (corrupt, partial, or a decode worker is restarting)
+        // and wait for the next one.
       }
     }
   } finally {
