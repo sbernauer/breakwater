@@ -15,6 +15,8 @@ const stRes = document.getElementById("st-res");
 // The frame worker owns the `/ws/frames` websocket and the canvas; see the top of `frame-worker.js`
 // for why. The JSON messages arrive on `/ws`, see `connection.js`.
 let frameWorker = null;
+// Set once the frame worker's script has loaded, see `startFrameWorker`.
+let frameWorkerReady = false;
 let framesConnected = false;
 let eventsConnected = false;
 
@@ -44,6 +46,12 @@ function updateConnState() {
 function sizeCanvas(width, height) {
   canvasWidth = width;
   canvasHeight = height;
+
+  // A canvas handed to a worker whose script then fails to load could never be handed over
+  // again, so we wait until the worker is there. Its `ready` message brings us back here.
+  if (!frameWorkerReady) {
+    return;
+  }
 
   if (canvasHandedOver) {
     // Reconnected - the worker still owns the canvas, so just let it know the size.
@@ -77,7 +85,13 @@ function startFrameWorker() {
   const worker = new Worker("frame-worker.js");
 
   worker.onmessage = ({ data: msg }) => {
-    if (msg.type === "open") {
+    if (msg.type === "ready") {
+      frameWorkerReady = true;
+      // The `hello` may have arrived while the worker was still loading.
+      if (canvasWidth) {
+        sizeCanvas(canvasWidth, canvasHeight);
+      }
+    } else if (msg.type === "open") {
       framesConnected = true;
       updateConnState();
     } else if (msg.type === "close") {
@@ -92,6 +106,19 @@ function startFrameWorker() {
     } else if (msg.type === "snapshot") {
       saveSnapshot(msg.blob);
     }
+  };
+  // Before `ready`, an error means that the worker's script failed to load, e.g. because the
+  // server was restarting. Such a worker silently drops every message we send it, so we replace
+  // it - after a second, so that a server which is down doesn't get a request storm. Later
+  // errors are bugs in the worker, which the browser already reports in the console.
+  worker.onerror = () => {
+    if (frameWorkerReady) {
+      return;
+    }
+    worker.terminate();
+    setTimeout(() => {
+      frameWorker = startFrameWorker();
+    }, 1000);
   };
 
   worker.postMessage({ type: "start", url: wsUrl("/ws/frames") });

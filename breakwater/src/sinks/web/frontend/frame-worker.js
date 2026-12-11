@@ -313,3 +313,6 @@ setInterval(() => {
   self.postMessage({ type: "fps", fps: framesThisSecond });
   framesThisSecond = 0;
 }, 1000);
+
+// Tells the page that this script loaded, see `startFrameWorker` in `canvas.js`.
+self.postMessage({ type: "ready" });
