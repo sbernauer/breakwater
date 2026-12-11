@@ -80,6 +80,11 @@ impl CollectorStatistics {
         self.latest_per_worker.remove(&worker_id);
     }
 
+    /// The latest snapshot of a connected worker, `None` if it hasn't sent one yet.
+    pub fn latest(&self, worker_id: Uuid) -> Option<&StatisticsInformationEvent> {
+        self.latest_per_worker.get(&worker_id)
+    }
+
     /// Builds the event published to the sinks: persistent grand totals for bytes/denied, plus the
     /// live values summed across the connected workers' latest snapshots: connections, bytes per
     /// second (in total and per IP) and the statistic event count.
@@ -124,6 +129,8 @@ impl CollectorStatistics {
             // Workers don't render, so there's no frame/fps to report at the collector.
             frame: 0,
             fps: 0,
+            // Only the collector knows the workers' connections, so it fills this in.
+            cluster: None,
         }
     }
 

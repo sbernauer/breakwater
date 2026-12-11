@@ -21,7 +21,8 @@ use std::{
 use breakwater::{
     sinks::start_sinks,
     statistics::{
-        STATS_REPORT_INTERVAL, StatisticsEvent, StatisticsInformationEvent, StatisticsSaveMode,
+        ClusterInformation, STATS_REPORT_INTERVAL, StatisticsEvent, StatisticsInformationEvent,
+        StatisticsSaveMode, WorkerInformation,
     },
 };
 use breakwater_parser::{SimpleFrameBuffer, TimeTrackingPixel, get_current_ns_since_unix_epoch};
@@ -51,12 +52,76 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 /// none).
 type UnmergedFrame = Option<Vec<TimeTrackingPixel>>;
 
+/// A connected worker: its newest unmerged frame, plus how its connection to us is doing.
+struct ConnectedWorker {
+    frame: UnmergedFrame,
+    link: WorkerLink,
+}
+
+/// A worker's connection to us, as shown on the web UI's network map. The counters are cumulative
+/// over the connection, the web UI computes the rates.
+#[derive(Clone, Copy, Debug)]
+struct WorkerLink {
+    peer: SocketAddr,
+    connected_since_ns: u64,
+    frames: u64,
+    frame_bytes: u64,
+    recv_ns: u64,
+    latency_ns: u64,
+}
+
+impl WorkerLink {
+    fn new(peer: SocketAddr) -> Self {
+        Self {
+            peer,
+            connected_since_ns: get_current_ns_since_unix_epoch(),
+            frames: 0,
+            frame_bytes: 0,
+            recv_ns: 0,
+            latency_ns: 0,
+        }
+    }
+
+    fn record_frame(&mut self, recv_duration: Duration, latency: Duration, bytes: u64) {
+        self.frames += 1;
+        self.frame_bytes += bytes;
+        self.recv_ns = self.recv_ns.saturating_add(recv_duration.as_nanos() as u64);
+        self.latency_ns = self.latency_ns.saturating_add(latency.as_nanos() as u64);
+    }
+
+    /// Describes the worker for [`ClusterInformation`]. `statistics` is the worker's latest
+    /// statistics snapshot, `None` if it hasn't sent one yet.
+    fn information(
+        &self,
+        worker_id: Uuid,
+        statistics: Option<&StatisticsInformationEvent>,
+    ) -> WorkerInformation {
+        WorkerInformation {
+            id: worker_id.to_string(),
+            address: self.peer,
+            connected_since_ns: self.connected_since_ns,
+            frames: self.frames,
+            frame_bytes: self.frame_bytes,
+            recv_ns: self.recv_ns,
+            latency_ns: self.latency_ns,
+            connections: statistics.map_or(0, |s| s.connections),
+            bytes_per_s: statistics.map_or(0, |s| s.bytes_per_s),
+            connections_for_ip: statistics
+                .map(|s| s.connections_for_ip.clone())
+                .unwrap_or_default(),
+            bytes_per_s_for_ip: statistics
+                .map(|s| s.bytes_per_s_for_ip.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
 /// The connected workers, keyed by UUID. A duplicate UUID is refused at connect time, so each entry
 /// maps to exactly one live connection. A connection that goes silent is dropped after
 /// [`protocol::WORKER_TIMEOUT`], which frees its UUID. Read by the render loop every tick and
 /// written by the worker connections on (dis)connect and per frame — a `std` (sync) `Mutex` because
 /// every critical section is a short map op that never crosses an `.await`.
-type Workers = Arc<Mutex<HashMap<Uuid, UnmergedFrame>>>;
+type Workers = Arc<Mutex<HashMap<Uuid, ConnectedWorker>>>;
 
 /// Frame buffers the render loop has merged, for the worker connections to receive their next frame
 /// into, so a frame costs no allocation. A buffer is only allocated while the pool is empty, so the
@@ -147,6 +212,8 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     ));
     let publish_task = tokio::spawn(publish_statistics(
         statistics.clone(),
+        workers.clone(),
+        config.fps,
         statistics_information_tx,
         statistics_save_mode,
     ));
@@ -324,7 +391,12 @@ async fn serve_worker(
                     .lock()
                     .expect("workers lock poisoned")
                     .get_mut(&worker_id)
-                    .and_then(|slot| slot.replace(frame));
+                    .and_then(|worker| {
+                        worker
+                            .link
+                            .record_frame(recv_duration, latency, frame_size_bytes);
+                        worker.frame.replace(frame)
+                    });
                 frame = superseded.unwrap_or_else(|| take_frame_buffer(frame_pool, pixel_count));
             }
             WorkerData::Statistics(event) => {
@@ -372,7 +444,7 @@ async fn render_loop(
             .lock()
             .expect("workers lock poisoned")
             .values_mut()
-            .filter_map(Option::take)
+            .filter_map(|worker| worker.frame.take())
             .collect();
         // Nothing new: the sinks' framebuffer still shows the current canvas.
         if frames.is_empty() {
@@ -428,11 +500,14 @@ async fn log_metrics(metrics: Arc<CollectorMetrics>, workers: Workers) {
 
 /// Runs for the whole process lifetime, doing two things on their own intervals:
 /// - every [`STATS_REPORT_INTERVAL`], publishes the aggregated event on the broadcast channel the
-///   sinks already consume — so the overlay renders the merged, per-IP view with no extra work;
+///   sinks already consume — so the overlay renders the merged, per-IP view with no extra work. The
+///   event also carries the per-worker view as [`ClusterInformation`], for the web UI's network map;
 /// - every configured save interval (when enabled), persists the grand totals to the save file so
 ///   the "big numbers" survive a collector restart.
 async fn publish_statistics(
     statistics: SharedStatistics,
+    workers: Workers,
+    fps: u32,
     statistics_information_tx: broadcast::Sender<StatisticsInformationEvent>,
     save_mode: StatisticsSaveMode,
 ) {
@@ -450,10 +525,28 @@ async fn publish_statistics(
     loop {
         tokio::select! {
             _ = report.tick() => {
-                let event = statistics
+                // Copy the links out first, so that we never hold both locks at once.
+                let links: Vec<(Uuid, WorkerLink)> = workers
                     .lock()
-                    .expect("collector statistics lock poisoned")
-                    .published_event();
+                    .expect("workers lock poisoned")
+                    .iter()
+                    .map(|(&worker_id, worker)| (worker_id, worker.link))
+                    .collect();
+                let statistics = statistics
+                    .lock()
+                    .expect("collector statistics lock poisoned");
+                let mut event = statistics.published_event();
+                event.cluster = Some(ClusterInformation {
+                    timestamp_ns: get_current_ns_since_unix_epoch(),
+                    fps,
+                    workers: links
+                        .iter()
+                        .map(|(worker_id, link)| {
+                            link.information(*worker_id, statistics.latest(*worker_id))
+                        })
+                        .collect(),
+                });
+                drop(statistics);
                 // A send error just means no sink is currently subscribed; nothing to do about it.
                 let _ = statistics_information_tx.send(event);
             }
@@ -480,7 +573,13 @@ fn register(workers: &Workers, worker_id: Uuid, peer: SocketAddr) -> bool {
         return false;
     }
 
-    workers.insert(worker_id, None);
+    workers.insert(
+        worker_id,
+        ConnectedWorker {
+            frame: None,
+            link: WorkerLink::new(peer),
+        },
+    );
     info!(
         %worker_id,
         %peer,
@@ -500,4 +599,50 @@ fn deregister(workers: &Workers, worker_id: Uuid, peer: SocketAddr) {
         connected_workers = workers.len(),
         "Worker disconnected"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::*;
+
+    #[test]
+    fn worker_information_keeps_the_clients_of_each_worker_apart() {
+        let (w1, w2) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (v4, v6): (IpAddr, IpAddr) = ("1.2.3.4".parse().unwrap(), "::1".parse().unwrap());
+        let clients = |ip: IpAddr, bytes_per_s: u64| StatisticsInformationEvent {
+            connections: 1,
+            bytes_per_s,
+            connections_for_ip: HashMap::from([(ip, 1)]),
+            bytes_per_s_for_ip: HashMap::from([(ip, bytes_per_s)]),
+            ..Default::default()
+        };
+        let mut statistics = CollectorStatistics::default();
+        statistics.record(w1, clients(v4, 100));
+        statistics.record(w2, clients(v6, 200));
+
+        let mut link = WorkerLink::new("[::1]:4000".parse().unwrap());
+        link.record_frame(Duration::from_millis(5), Duration::from_millis(7), 64);
+        link.record_frame(Duration::from_millis(3), Duration::from_millis(9), 64);
+
+        let first = link.information(w1, statistics.latest(w1));
+        assert_eq!(first.id, w1.to_string());
+        assert_eq!(first.frames, 2);
+        assert_eq!(first.frame_bytes, 128);
+        assert_eq!(first.recv_ns, 8_000_000);
+        assert_eq!(first.latency_ns, 16_000_000);
+        assert_eq!(first.bytes_per_s, 100);
+        assert_eq!(first.connections_for_ip, HashMap::from([(v4, 1)]));
+        assert_eq!(first.bytes_per_s_for_ip, HashMap::from([(v4, 100)]));
+
+        let second = link.information(w2, statistics.latest(w2));
+        assert_eq!(second.connections_for_ip, HashMap::from([(v6, 1)]));
+        assert_eq!(second.bytes_per_s_for_ip, HashMap::from([(v6, 200)]));
+
+        // A worker that hasn't sent statistics yet has no clients.
+        let fresh = link.information(Uuid::from_u128(3), None);
+        assert_eq!(fresh.connections, 0);
+        assert!(fresh.connections_for_ip.is_empty());
+    }
 }

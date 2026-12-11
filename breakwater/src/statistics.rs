@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     fs::File,
     io,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
@@ -81,6 +81,54 @@ pub struct StatisticsInformationEvent {
     pub bytes_per_s_for_ip: HashMap<IpAddr, u64>,
 
     pub statistic_events: u64,
+
+    /// The workers of a distributed setup and the traffic between them, for the web UI's network
+    /// map. Only set by the breakwater-deich collector, `None` everywhere else.
+    ///
+    /// This struct is also sent from deich workers to the collector with postcard, which can't skip
+    /// fields, so this must not use `skip_serializing_if`. The `default` keeps save files from before
+    /// this field loadable.
+    #[serde(default)]
+    pub cluster: Option<ClusterInformation>,
+}
+
+/// A snapshot of a distributed setup: the workers and what flows through them.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ClusterInformation {
+    /// The collector's clock (ns since the UNIX epoch) when it took this snapshot. The web UI
+    /// computes rates from the cumulative worker counters over the time between two snapshots.
+    pub timestamp_ns: u64,
+    /// The frame rate the workers send their framebuffers at.
+    pub fps: u32,
+    pub workers: Vec<WorkerInformation>,
+}
+
+/// One worker as the collector sees it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkerInformation {
+    pub id: String,
+    /// The worker's end of its connection to the collector.
+    pub address: SocketAddr,
+    /// When the worker connected (ns since the UNIX epoch). Changes when the worker reconnects,
+    /// which also resets the cumulative counters below.
+    pub connected_since_ns: u64,
+
+    /// Number of framebuffers received from this worker.
+    pub frames: u64,
+    /// Bytes of framebuffers received from this worker.
+    pub frame_bytes: u64,
+    /// Total time spent reading framebuffers off the wire. Its increase over the elapsed time is how
+    /// busy the link from this worker is.
+    pub recv_ns: u64,
+    /// Sum of the latencies from the worker starting to send a framebuffer until the collector has
+    /// received it. Only meaningful if the clocks of worker and collector are in sync.
+    pub latency_ns: u64,
+
+    /// The worker's Pixelflut clients, from its latest statistics.
+    pub connections: u32,
+    pub bytes_per_s: u64,
+    pub connections_for_ip: HashMap<IpAddr, u32>,
+    pub bytes_per_s_for_ip: HashMap<IpAddr, u64>,
 }
 
 #[expect(clippy::struct_field_names)]
@@ -299,6 +347,7 @@ impl Statistics {
                 .map(|(ip, bytes_per_s)| (*ip, bytes_per_s.get_average()))
                 .collect(),
             statistic_events,
+            cluster: None,
         }
     }
 }
