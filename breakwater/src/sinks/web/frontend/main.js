@@ -5,6 +5,7 @@ import "./canvas.js";
 import "./endpoints.js";
 import "./stats.js";
 import "./chat.js";
+import "./network.js";
 import { connect } from "./connection.js";
 
 connect();

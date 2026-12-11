@@ -48,8 +48,18 @@
       </div>
 
       <!-- ---------- Network map (see network.js) ---------- -->
-      <section class="network-view" id="network-view" role="tabpanel" hidden>
-        <p class="network-empty">waiting for data…</p>
+      <section class="network-view" id="network-view" role="tabpanel" aria-label="Network map" hidden>
+        <div class="net-kpis" id="net-kpis"></div>
+        <div class="net-stage" id="net-stage">
+          <div class="net-canvas" id="net-canvas">
+            <svg class="net-edges" id="net-edges" aria-hidden="true"></svg>
+            <div class="net-nodes" id="net-nodes"></div>
+          </div>
+          <p class="net-empty" id="net-empty">Waiting for the first statistics…</p>
+        </div>
+        <div class="net-legend" id="net-legend"></div>
+        <div class="net-tooltip" id="net-tooltip" role="tooltip" hidden></div>
+        <div class="net-stale">Reconnecting…</div>
       </section>
     </main>
 
