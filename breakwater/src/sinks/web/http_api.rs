@@ -8,7 +8,7 @@ use axum::{
         ConnectInfo, State, WebSocketUpgrade,
         ws::{Message, Utf8Bytes, WebSocket},
     },
-    response::{Html, Response},
+    response::Response,
 };
 use futures::{SinkExt, StreamExt, stream::SplitSink};
 use tokio::{sync::broadcast, time::Instant};
@@ -31,9 +31,50 @@ const CHAT_RATE_LIMIT_WINDOW: Duration = Duration::from_mins(1);
 /// clients that only briefly went away, as we close the websocket while a browser tab is hidden.
 const CHAT_HISTORY_LEN: usize = 100;
 
-pub async fn index() -> Html<&'static str> {
-    include_str!("index.html").into()
-}
+/// Content type for JavaScript. Browsers refuse to run module scripts and workers that are served
+/// as anything else.
+const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
+
+/// The files making up the web UI, embedded into the binary, as `(path, content type, body)`.
+///
+/// Note: If you add a file to the `frontend` directory, please also add it here.
+pub const FRONTEND_FILES: &[(&str, &str, &str)] = &[
+    (
+        "/",
+        "text/html; charset=utf-8",
+        include_str!("frontend/index.html"),
+    ),
+    (
+        "/style.css",
+        "text/css; charset=utf-8",
+        include_str!("frontend/style.css"),
+    ),
+    ("/main.js", JAVASCRIPT, include_str!("frontend/main.js")),
+    ("/util.js", JAVASCRIPT, include_str!("frontend/util.js")),
+    (
+        "/connection.js",
+        JAVASCRIPT,
+        include_str!("frontend/connection.js"),
+    ),
+    ("/canvas.js", JAVASCRIPT, include_str!("frontend/canvas.js")),
+    (
+        "/endpoints.js",
+        JAVASCRIPT,
+        include_str!("frontend/endpoints.js"),
+    ),
+    ("/stats.js", JAVASCRIPT, include_str!("frontend/stats.js")),
+    ("/chat.js", JAVASCRIPT, include_str!("frontend/chat.js")),
+    (
+        "/frame-worker.js",
+        JAVASCRIPT,
+        include_str!("frontend/frame-worker.js"),
+    ),
+    (
+        "/decode-worker.js",
+        JAVASCRIPT,
+        include_str!("frontend/decode-worker.js"),
+    ),
+];
 
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
@@ -49,8 +90,10 @@ pub async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, ip, state))
 }
 
+/// Serves the JSON messages (hello, statistics and chat) of one client. Frames have their own
+/// websocket, see [`frames_ws_handler`].
 async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
-    // Split so we can read incoming chat messages and write outgoing frames/stats/chat concurrently.
+    // Split so we can read incoming chat messages and write outgoing stats/chat concurrently.
     let (mut sender, mut receiver) = socket.split();
 
     // Tell the client the canvas dimensions (so it can size the `<canvas>` and allocate
@@ -70,7 +113,6 @@ async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
         return;
     }
 
-    let mut frame_rx = state.frame_tx.subscribe();
     let mut stats_rx = state.stats_tx.subscribe();
 
     // Grab the chat history and subscribe to new messages in one go, i.e. while holding the lock.
@@ -97,20 +139,6 @@ async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
 
     loop {
         tokio::select! {
-            frame = frame_rx.recv() => match frame {
-                Ok(frame) => {
-                    if sender.send(Message::Binary(frame)).await.is_err() {
-                        // Client disconnected.
-                        break;
-                    }
-                }
-                // This client fell behind: skip the dropped frames and continue with the newest one.
-                // This is what throttles slow clients to a lower frame rate.
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    trace!(skipped, "web client lagging behind, dropping frames");
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            },
             stats_msg = stats_rx.recv() => match stats_msg {
                 Ok(json) => {
                     if sender.send(Message::Text(json)).await.is_err() {
@@ -134,6 +162,43 @@ async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
                 // Client closed the connection or errored.
                 Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 // Ignore anything else the client might send (binary, ping, pong).
+                Some(Ok(_)) => {}
+            },
+        }
+    }
+}
+
+/// The frames get a websocket of their own, so that a client can stop receiving them (e.g. while
+/// it shows something else than the canvas) and still get statistics and chat on `/ws`.
+pub async fn frames_ws_handler(ws: WebSocketUpgrade, State(state): State<WebState>) -> Response {
+    ws.on_upgrade(move |socket| handle_frames_socket(socket, state))
+}
+
+/// Sends every compressed frame to the client. The frames are only encoded while at least one
+/// client is subscribed, see `WebSink::encode_loop`.
+async fn handle_frames_socket(socket: WebSocket, state: WebState) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut frame_rx = state.frame_tx.subscribe();
+
+    loop {
+        tokio::select! {
+            frame = frame_rx.recv() => match frame {
+                Ok(frame) => {
+                    if sender.send(Message::Binary(frame)).await.is_err() {
+                        // Client disconnected.
+                        break;
+                    }
+                }
+                // This client fell behind: skip the dropped frames and continue with the newest one.
+                // This is what throttles slow clients to a lower frame rate.
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    trace!(skipped, "web client lagging behind, dropping frames");
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            // The client doesn't send us anything, but we need to notice when it goes away.
+            incoming = receiver.next() => match incoming {
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                 Some(Ok(_)) => {}
             },
         }

@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use axum::{Router, extract::ws::Utf8Bytes, routing::get};
+use axum::{Router, extract::ws::Utf8Bytes, http::header, routing::get};
 use breakwater_parser::{FB_BYTES_PER_PIXEL, FrameBuffer, PixelColorBytes};
 use bytes::Bytes;
 use color_eyre::eyre::{self, Context, ensure};
@@ -163,10 +163,16 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for WebSin
             }
         });
 
-        let app = Router::new()
-            .route("/", get(http_api::index))
+        let mut app = Router::new()
             .route("/ws", get(http_api::ws_handler))
-            .with_state(state);
+            .route("/ws/frames", get(http_api::frames_ws_handler));
+        for &(path, content_type, body) in http_api::FRONTEND_FILES {
+            app = app.route(
+                path,
+                get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) }),
+            );
+        }
+        let app = app.with_state(state);
 
         // One HTTP server per listen address. They all share the same router - and therefore the
         // same frame, statistics and chat channels - so it doesn't matter which one a client uses.
@@ -184,8 +190,8 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for WebSin
             // We deliberately don't use axum's `with_graceful_shutdown` here: it waits for all open
             // connections, so a single client that opened a connection without ever completing its
             // request would keep us from ever shutting down. There is also nothing worth draining, as
-            // the only plain HTTP response we serve is the (small and static) index page. So we just
-            // abort these tasks once the encoder loop below is done.
+            // the only plain HTTP responses we serve are the (small and static) web UI files. So we
+            // just abort these tasks once the encoder loop below is done.
             // Note that websocket connections would *not* hold a graceful shutdown up, as hyper stops
             // tracking a connection once it has been upgraded.
             servers.push(tokio::spawn(async move {
