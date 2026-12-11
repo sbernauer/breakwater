@@ -10,6 +10,9 @@ All notable changes to this project will be documented in this file.
   It parses shuffled commands up to 2.5x faster than `original` and needs ~20% fewer CPU cycles per byte in the server, but is slower for commands with 1-digit coordinates (as used with `OFFSET`).
   It only recognizes commands at the start of a line and may set a pixel for `PX` commands with invalid coordinates.
   It doesn't support the `binary-set-pixel` and `binary-sync-pixels` features, so breakwater refuses to start with these combinations.
+- Add a Network tab to the web UI of a breakwater-deich collector.
+  It shows a live map of the Pixelflut clients, the workers and the collector with the traffic between them, and per worker its frame rate, uplink load and average frame latency.
+  While the tab is open, the browser receives no canvas frames.
 
 ### Changed
 

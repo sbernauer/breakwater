@@ -59,6 +59,10 @@ The Web UI is then available at `http://<your-server>:8080`.
 Use `--web-listen-address` to bind somewhere else, the argument can be repeated in case you need to
 bind to multiple addresses explicitly.
 
+On a breakwater-deich collector, the Web UI has a second tab, Network, showing which clients send to which worker and how busy each worker's link to the collector is.
+Open `http://<your-server>:8080/#network` to go straight to it, e.g. on a beamer.
+The frame latency it shows compares the worker's clock with the collector's, so it is only right if both are in sync, e.g. via NTP.
+
 Alternatively you can start a VNC server and connect any VNC client to it.
 You may need to install some additional packages with `sudo apt install clang pkg-config libvncserver-dev`
 Then you can directly run the server with
