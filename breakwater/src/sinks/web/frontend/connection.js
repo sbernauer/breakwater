@@ -35,6 +35,11 @@ export function send(msg) {
 
 export function connect() {
   clearTimeout(reconnectTimer);
+  // Not while the page is hidden, which includes a tab opened in the background. The
+  // `visibilitychange` listener below connects once it is shown.
+  if (document.hidden) {
+    return;
+  }
   socket = new WebSocket(wsUrl("/ws"));
 
   socket.onopen = () => {

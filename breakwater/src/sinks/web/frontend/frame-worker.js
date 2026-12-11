@@ -277,7 +277,12 @@ self.onmessage = ({ data: msg }) => {
     case "start":
       socketUrl = msg.url;
       createPool();
-      connect();
+      // A tab opened in the background must not stream frames until it is shown for the first
+      // time; the `paused` message below connects once it is.
+      paused = msg.paused;
+      if (!paused) {
+        connect();
+      }
       break;
     case "canvas":
       offscreen = msg.canvas;

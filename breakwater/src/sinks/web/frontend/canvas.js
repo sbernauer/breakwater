@@ -121,7 +121,7 @@ function startFrameWorker() {
     }, 1000);
   };
 
-  worker.postMessage({ type: "start", url: wsUrl("/ws/frames") });
+  worker.postMessage({ type: "start", url: wsUrl("/ws/frames"), paused: document.hidden });
   return worker;
 }
 
