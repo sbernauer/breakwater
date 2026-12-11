@@ -50,6 +50,20 @@ pub const FRONTEND_FILES: &[(&str, &str, &str)] = &[
         include_str!("frontend/style.css"),
     ),
     ("/main.js", JAVASCRIPT, include_str!("frontend/main.js")),
+    ("/util.js", JAVASCRIPT, include_str!("frontend/util.js")),
+    (
+        "/connection.js",
+        JAVASCRIPT,
+        include_str!("frontend/connection.js"),
+    ),
+    ("/canvas.js", JAVASCRIPT, include_str!("frontend/canvas.js")),
+    (
+        "/endpoints.js",
+        JAVASCRIPT,
+        include_str!("frontend/endpoints.js"),
+    ),
+    ("/stats.js", JAVASCRIPT, include_str!("frontend/stats.js")),
+    ("/chat.js", JAVASCRIPT, include_str!("frontend/chat.js")),
     (
         "/frame-worker.js",
         JAVASCRIPT,
