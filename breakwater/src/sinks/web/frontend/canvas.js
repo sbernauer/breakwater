@@ -2,6 +2,7 @@
 // and its controls (fullscreen, PNG download).
 
 import { on, onConnectionChange } from "./connection.js";
+import { activeTab, onTabChange } from "./tabs.js";
 import { copyText, loadSetting, saveSetting, wsUrl } from "./util.js";
 
 // =====================================================================
@@ -99,7 +100,7 @@ function startFrameWorker() {
       updateConnState();
     } else if (msg.type === "fps") {
       fpsEl.textContent = `${msg.fps} fps`;
-      stFps.textContent = `${msg.fps} fps`;
+      stFps.textContent = framesPaused() ? "paused" : `${msg.fps} fps`;
     } else if (msg.type === "color") {
       cursorColor = msg;
       updateCoordReadout();
@@ -121,17 +122,23 @@ function startFrameWorker() {
     }, 1000);
   };
 
-  worker.postMessage({ type: "start", url: wsUrl("/ws/frames"), paused: document.hidden });
+  worker.postMessage({ type: "start", url: wsUrl("/ws/frames"), paused: framesPaused() });
   return worker;
 }
 
-// Close the frames websocket while nobody can see the canvas and reconnect once it is visible
-// again. Nothing is composited for a hidden tab anyway, while the server happily keeps pushing a
-// few hundred Mbit/s at us. Closing also drops our frame subscription on the server, which stops
-// compressing frames entirely once the last viewer is gone.
-document.addEventListener("visibilitychange", () => {
-  frameWorker?.postMessage({ type: "paused", paused: document.hidden });
-});
+// Close the frames websocket while nobody can see the canvas - because the browser tab is hidden or
+// the network map is shown instead - and reconnect once it is visible again. Nothing is composited
+// for a hidden canvas anyway, while the server happily keeps pushing a few hundred Mbit/s at us.
+// Closing also drops our frame subscription on the server, which stops compressing frames entirely
+// once the last viewer is gone.
+function framesPaused() {
+  return document.hidden || activeTab() !== "canvas";
+}
+function updateFramesPaused() {
+  frameWorker?.postMessage({ type: "paused", paused: framesPaused() });
+}
+document.addEventListener("visibilitychange", updateFramesPaused);
+onTabChange(updateFramesPaused);
 
 // Decompressing the frames needs the Compression Streams API, and we hand the canvas to a
 // worker to keep the frame path off the main thread. Without either we can't show a single

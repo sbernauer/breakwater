@@ -26,6 +26,47 @@ html, body {
   height: 100vh;
 }
 
+/* ---------- Main area: the tabs above the canvas or the network map ---------- */
+.main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: #000;
+}
+.main > .player,
+.main > .network-view { flex: 1; }
+/* The rules below set `display`, which would otherwise win over the `hidden` attribute. */
+.tabs[hidden],
+.player[hidden],
+.network-view[hidden] { display: none; }
+
+.tabs {
+  display: flex;
+  align-items: center;
+  padding: 8px 14px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+.tabs .seg-btn { padding: 6px 16px; font-size: 12px; }
+.tabs .seg-btn:not(.active):hover { color: var(--text); }
+
+.network-view {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+.network-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  color: var(--text-dim);
+  font-style: italic;
+}
+
 /* ---------- Player ---------- */
 .player {
   position: relative;

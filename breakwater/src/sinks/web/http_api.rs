@@ -56,6 +56,7 @@ pub const FRONTEND_FILES: &[(&str, &str, &str)] = &[
         JAVASCRIPT,
         include_str!("frontend/connection.js"),
     ),
+    ("/tabs.js", JAVASCRIPT, include_str!("frontend/tabs.js")),
     ("/canvas.js", JAVASCRIPT, include_str!("frontend/canvas.js")),
     (
         "/endpoints.js",

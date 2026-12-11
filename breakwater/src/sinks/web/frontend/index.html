@@ -9,34 +9,49 @@
 </head>
 <body>
   <div class="app">
-    <!-- ---------- Player ---------- -->
-    <div class="player" id="player" tabindex="0">
-      <canvas id="canvas"></canvas>
-      <div id="coord-readout"></div>
+    <main class="main">
+      <!-- ---------- Tabs (only for a distributed setup, see tabs.js) ---------- -->
+      <nav class="tabs" id="tabs" hidden>
+        <div class="seg" role="tablist" aria-label="View">
+          <button type="button" class="seg-btn active" role="tab" aria-selected="true" aria-controls="player" data-tab="canvas">Canvas</button>
+          <button type="button" class="seg-btn" role="tab" aria-selected="false" aria-controls="network-view" data-tab="network">Network</button>
+        </div>
+      </nav>
 
-      <div id="unsupported" hidden>
-        <strong>Your browser can't show the canvas</strong>
-        It does not support <code>DecompressionStream</code>, which we use to unpack the frames.
-        We need to compress the frames to keep the traffic at somewhat manageable levels.
-        Please use a more modern browser, e.g. Chrome/Edge 80+, Firefox 113+ or Safari 16.4+.
+      <!-- ---------- Player ---------- -->
+      <div class="player" id="player" tabindex="0" role="tabpanel">
+        <canvas id="canvas"></canvas>
+        <div id="coord-readout"></div>
+
+        <div id="unsupported" hidden>
+          <strong>Your browser can't show the canvas</strong>
+          It does not support <code>DecompressionStream</code>, which we use to unpack the frames.
+          We need to compress the frames to keep the traffic at somewhat manageable levels.
+          Please use a more modern browser, e.g. Chrome/Edge 80+, Firefox 113+ or Safari 16.4+.
+        </div>
+
+        <div id="conn-status" class="show">Connecting…</div>
+        <div id="fps">connecting…</div>
+
+        <div class="controls">
+          <span class="title">Pixelflut canvas (breakwater)</span>
+          <span class="hint">Click a pixel to copy its <code>PX</code> command</span>
+          <span class="spacer"></span>
+          <button class="icon-btn" id="download" title="Download the current frame as PNG" aria-label="Download the current frame as PNG">
+            <svg viewBox="0 0 24 24"><path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/></svg>
+          </button>
+          <button class="icon-btn" id="fullscreen" title="Fullscreen" aria-label="Fullscreen">
+            <svg id="fs-enter" viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
+            <svg id="fs-exit" viewBox="0 0 24 24" style="display:none"><path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></svg>
+          </button>
+        </div>
       </div>
 
-      <div id="conn-status" class="show">Connecting…</div>
-      <div id="fps">connecting…</div>
-
-      <div class="controls">
-        <span class="title">Pixelflut canvas (breakwater)</span>
-        <span class="hint">Click a pixel to copy its <code>PX</code> command</span>
-        <span class="spacer"></span>
-        <button class="icon-btn" id="download" title="Download the current frame as PNG" aria-label="Download the current frame as PNG">
-          <svg viewBox="0 0 24 24"><path d="M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z"/></svg>
-        </button>
-        <button class="icon-btn" id="fullscreen" title="Fullscreen" aria-label="Fullscreen">
-          <svg id="fs-enter" viewBox="0 0 24 24"><path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"/></svg>
-          <svg id="fs-exit" viewBox="0 0 24 24" style="display:none"><path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"/></svg>
-        </button>
-      </div>
-    </div>
+      <!-- ---------- Network map (see network.js) ---------- -->
+      <section class="network-view" id="network-view" role="tabpanel" hidden>
+        <p class="network-empty">waiting for data…</p>
+      </section>
+    </main>
 
     <!-- ---------- Sidebar ---------- -->
     <aside class="sidebar">
