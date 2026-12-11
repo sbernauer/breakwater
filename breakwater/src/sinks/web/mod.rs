@@ -163,7 +163,9 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for WebSin
             }
         });
 
-        let mut app = Router::new().route("/ws", get(http_api::ws_handler));
+        let mut app = Router::new()
+            .route("/ws", get(http_api::ws_handler))
+            .route("/ws/frames", get(http_api::frames_ws_handler));
         for &(path, content_type, body) in http_api::FRONTEND_FILES {
             app = app.route(
                 path,

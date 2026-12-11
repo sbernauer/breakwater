@@ -1,17 +1,17 @@
 // Frame worker.
 //
-// The worker owns the websocket, decompresses every frame and paints it onto the canvas that the
-// page transfers to it. The main thread therefore never touches a multi-megabyte frame; it only
-// relays chat/stats JSON and UI events. That keeps DOM work (chat, the stats list) from stalling
-// rendering and, more importantly, gets decoding off the one thread that also has to run layout and
-// compositing.
+// The worker owns the frames websocket (`/ws/frames`), decompresses every frame and paints it onto
+// the canvas that the page transfers to it. The main thread therefore never touches a multi-megabyte
+// frame; it only handles the JSON messages (on a websocket of its own) and UI events. That keeps DOM
+// work (chat, the stats list) from stalling rendering and, more importantly, gets decoding off the
+// one thread that also has to run layout and compositing.
 
 "use strict";
 
 let socket = null;
 let socketUrl = null;
 let reconnectTimer = null;
-let paused = false;      // set while the page is hidden
+let paused = false;      // set while the page doesn't show the canvas, e.g. while it is hidden
 
 let offscreen = null;
 let ctx = null;
@@ -223,18 +223,13 @@ function connect() {
 
   socket.onopen = () => self.postMessage({ type: "open" });
   socket.onmessage = (event) => {
-    if (typeof event.data === "string") {
-      // hello/stats/chat are the page's business, not ours.
-      self.postMessage({ type: "text", data: event.data });
-    } else {
-      latest = event.data;
-      pump();
-    }
+    latest = event.data;
+    pump();
   };
   socket.onclose = () => {
     socket = null;
     self.postMessage({ type: "close" });
-    // Don't reconnect while the page is hidden, see the `visibility` message below.
+    // Don't reconnect while we are paused, see the `paused` message below.
     if (!paused) {
       reconnectTimer = setTimeout(connect, 1000);
     }
@@ -280,17 +275,12 @@ self.onmessage = ({ data: msg }) => {
       cursor = msg.px === null ? null : { px: msg.px, py: msg.py };
       reportCursor();
       break;
-    case "chat":
-      if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: "chat", name: msg.name, text: msg.text }));
-      }
-      break;
     case "snapshot":
       snapshot();
       break;
-    case "visibility":
-      paused = msg.hidden;
-      if (msg.hidden) {
+    case "paused":
+      paused = msg.paused;
+      if (msg.paused) {
         clearTimeout(reconnectTimer);
         socket?.close();
       } else if (!socket) {

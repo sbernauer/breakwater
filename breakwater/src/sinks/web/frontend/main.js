@@ -6,10 +6,14 @@ const fpsEl = document.getElementById("fps");
 const stFps = document.getElementById("st-fps");
 const stRes = document.getElementById("st-res");
 
-// The frame worker owns the websocket and the canvas; this page only orchestrates it. See the top
-// of `frame-worker.js` for why.
+// There are two websockets. This page owns `/ws`, which carries the JSON messages (hello, stats and
+// chat). The frame worker owns `/ws/frames` and the canvas; see the top of `frame-worker.js` for why.
+const wsBase = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}`;
+let eventsSocket = null;
+let eventsReconnectTimer = null;
+let eventsConnected = false;
 let frameWorker = null;
-let connected = false;
+let framesConnected = false;
 
 // Canvas geometry, mirrored from the `hello` message. Once the canvas has been handed to the
 // worker the page can neither set nor reliably read its size, but the cursor readout still
@@ -18,12 +22,15 @@ let canvasWidth = 0;
 let canvasHeight = 0;
 let canvasHandedOver = false;
 
-// Connection-state pill. `everConnected` distinguishes the first connect ("Connecting…") from a
-// later drop ("Reconnecting…"); the pill is hidden entirely once the socket is open.
+// Connection-state pill, shown while either websocket is down. `everConnected` distinguishes the
+// first connect ("Connecting…") from a later drop ("Reconnecting…").
 const connStatusEl = document.getElementById("conn-status");
 let everConnected = false;
-function setConnState(connected) {
+function updateConnState() {
+  // Without a frame worker (unsupported browser, see below) there is no frames websocket.
+  const connected = eventsConnected && (framesConnected || !frameWorker);
   if (connected) {
+    everConnected = true;
     connStatusEl.classList.remove("show");
   } else {
     connStatusEl.textContent = everConnected ? "Reconnecting…" : "Connecting…";
@@ -31,33 +38,19 @@ function setConnState(connected) {
   }
 }
 
-// Everything the server sends as JSON; the worker forwards these untouched.
+// Everything the server sends on `/ws`.
 function handleServerMessage(msg) {
   if (msg.type === "hello") {
     // Sent once on connect: canvas dimensions and the endpoints to advertise.
-    canvasWidth = msg.width;
-    canvasHeight = msg.height;
     stRes.textContent = `${msg.width}×${msg.height}`;
     renderEndpoints(msg.advertised_endpoints);
     yourIp = msg.your_ip ?? null;
     renderTopList();
     maxChatMessages = msg.chat_history_len ?? maxChatMessages;
 
-    if (canvasHandedOver) {
-      // Reconnected - the worker still owns the canvas, so just let it know the size.
-      frameWorker.postMessage({ type: "resize", width: msg.width, height: msg.height });
-    } else {
-      // Size the element *before* handing it over: `transferControlToOffscreen` may only be
-      // called once and the page can't change the size afterwards, so the intrinsic size that
-      // `object-fit: contain` letterboxes against has to be correct up front.
-      canvas.width = msg.width;
-      canvas.height = msg.height;
-      canvasHandedOver = true;
-      const offscreen = canvas.transferControlToOffscreen();
-      frameWorker.postMessage(
-        { type: "canvas", canvas: offscreen, width: msg.width, height: msg.height },
-        [offscreen],
-      );
+    // Without a frame worker there is no canvas to show the frames on.
+    if (frameWorker) {
+      sizeCanvas(msg.width, msg.height);
     }
   } else if (msg.type === "stats") {
     updateStats(msg);
@@ -68,24 +61,61 @@ function handleServerMessage(msg) {
   }
 }
 
+function sizeCanvas(width, height) {
+  canvasWidth = width;
+  canvasHeight = height;
+
+  if (canvasHandedOver) {
+    // Reconnected - the worker still owns the canvas, so just let it know the size.
+    frameWorker.postMessage({ type: "resize", width, height });
+  } else {
+    // Size the element *before* handing it over: `transferControlToOffscreen` may only be
+    // called once and the page can't change the size afterwards, so the intrinsic size that
+    // `object-fit: contain` letterboxes against has to be correct up front.
+    canvas.width = width;
+    canvas.height = height;
+    canvasHandedOver = true;
+    const offscreen = canvas.transferControlToOffscreen();
+    frameWorker.postMessage({ type: "canvas", canvas: offscreen, width, height }, [offscreen]);
+  }
+}
+
+function connectEvents() {
+  clearTimeout(eventsReconnectTimer);
+  eventsSocket = new WebSocket(`${wsBase}/ws`);
+
+  eventsSocket.onopen = () => {
+    eventsConnected = true;
+    updateConnState();
+    // The server replays its recent chat messages on every connect, so drop the ones we
+    // already have to not show them twice. Messages older than the server's history are lost
+    // that way, which is fine - the chat is not meant to be an archive.
+    chatMessages.replaceChildren();
+    updateChatJump();
+  };
+  eventsSocket.onmessage = (event) => handleServerMessage(JSON.parse(event.data));
+  eventsSocket.onclose = () => {
+    eventsSocket = null;
+    eventsConnected = false;
+    updateConnState();
+    // Don't reconnect while the page is hidden, see the `visibilitychange` listener below.
+    if (!document.hidden) {
+      eventsReconnectTimer = setTimeout(connectEvents, 1000);
+    }
+  };
+  eventsSocket.onerror = () => eventsSocket?.close();
+}
+
 function startFrameWorker() {
   const worker = new Worker("frame-worker.js");
 
   worker.onmessage = ({ data: msg }) => {
-    if (msg.type === "text") {
-      handleServerMessage(JSON.parse(msg.data));
-    } else if (msg.type === "open") {
-      connected = true;
-      everConnected = true;
-      setConnState(true);
-      // The server replays its recent chat messages on every connect, so drop the ones we
-      // already have to not show them twice. Messages older than the server's history are lost
-      // that way, which is fine - the chat is not meant to be an archive.
-      chatMessages.replaceChildren();
-      updateChatJump();
+    if (msg.type === "open") {
+      framesConnected = true;
+      updateConnState();
     } else if (msg.type === "close") {
-      connected = false;
-      setConnState(false);
+      framesConnected = false;
+      updateConnState();
     } else if (msg.type === "fps") {
       fpsEl.textContent = `${msg.fps} fps`;
       stFps.textContent = `${msg.fps} fps`;
@@ -97,20 +127,23 @@ function startFrameWorker() {
     }
   };
 
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  worker.postMessage({
-    type: "start",
-    url: `${proto}://${location.host}/ws`,
-  });
+  worker.postMessage({ type: "start", url: `${wsBase}/ws/frames` });
   return worker;
 }
 
-// Close the socket while the tab is in the background and reconnect once it is visible again.
+// Close both websockets while the tab is in the background and reconnect once it is visible again.
 // Nothing is composited for a hidden tab anyway, while the server happily keeps pushing a few
 // hundred Mbit/s at us. Closing also drops our frame subscription on the server, which stops
-// compressing frames entirely once the last viewer is gone.
+// compressing frames entirely once the last viewer is gone. Stats and chat aren't shown either, and
+// the server replays the recent chat messages when we reconnect.
 document.addEventListener("visibilitychange", () => {
-  frameWorker?.postMessage({ type: "visibility", hidden: document.hidden });
+  frameWorker?.postMessage({ type: "paused", paused: document.hidden });
+  if (document.hidden) {
+    clearTimeout(eventsReconnectTimer);
+    eventsSocket?.close();
+  } else if (!eventsSocket) {
+    connectEvents();
+  }
 });
 
 // Decompressing the frames needs the Compression Streams API, and we hand the canvas to a
@@ -122,13 +155,14 @@ if (typeof DecompressionStream === "undefined"
   || typeof Worker === "undefined"
   || typeof canvas.transferControlToOffscreen !== "function") {
   document.getElementById("unsupported").hidden = false;
-  connStatusEl.classList.remove("show");
   fpsEl.hidden = true;
   stFps.textContent = "unsupported";
 } else {
-  setConnState(false);
   frameWorker = startFrameWorker();
 }
+// Stats and chat don't need the frames, so they also work in browsers that can't show the canvas.
+updateConnState();
+connectEvents();
 
 // =====================================================================
 // Fullscreen (real)
@@ -620,12 +654,11 @@ chatForm.addEventListener("submit", (e) => {
     return;
   }
   if (!text) return;
-  if (!connected) {
+  if (!eventsConnected) {
     addMessage("", "Not connected — please wait a moment and try again.", true);
     return;
   }
-  // The worker owns the socket, so it does the sending. The server echoes the message back to
-  // everyone (including us), so we don't add it locally.
-  frameWorker.postMessage({ type: "chat", name, text });
+  // The server echoes the message back to everyone (including us), so we don't add it locally.
+  eventsSocket.send(JSON.stringify({ type: "chat", name, text }));
   chatText.value = "";
 });
