@@ -215,8 +215,10 @@ html, body {
   background: var(--status-color);
 }
 .status-mark.ok { --status-color: #0aac23; border-radius: 50%; }
-.status-mark.busy { --status-color: #fbb315; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
-.status-mark.saturated { --status-color: #dc3c3d; transform: rotate(45deg) scale(.8); }
+.status-mark.warning { --status-color: #fbb315; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.status-mark.critical { --status-color: #dc3c3d; transform: rotate(45deg) scale(.8); }
+.net-node[data-load="warning"] { border-color: #fbb315; }
+.net-node[data-load="critical"] { border-color: #dc3c3d; }
 .status-mark.unknown { --status-color: #666; border-radius: 50%; }
 
 .net-edge path { fill: none; pointer-events: none; }
@@ -229,6 +231,7 @@ html, body {
   top: 0;
   left: 0;
   display: flex;
+  align-items: center;
   gap: 6px;
   padding: 2px 8px;
   border: 1px solid #2c2c2c;

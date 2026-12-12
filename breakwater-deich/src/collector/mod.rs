@@ -14,8 +14,11 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
 };
 
 use breakwater::{
@@ -129,6 +132,13 @@ type Workers = Arc<Mutex<HashMap<Uuid, ConnectedWorker>>>;
 /// received, one waiting to be merged and one being merged).
 type FramePool = Arc<Mutex<Vec<Vec<TimeTrackingPixel>>>>;
 
+/// How the render loop keeps up, for the web UI's network map. The counters are cumulative.
+#[derive(Default)]
+struct RenderCounters {
+    renders: AtomicU64,
+    render_ns: AtomicU64,
+}
+
 /// Collector-wide statistics, shared between the worker-connection tasks (which feed it) and
 /// [`publish_statistics`] (which reads it).
 type SharedStatistics = Arc<Mutex<CollectorStatistics>>;
@@ -204,8 +214,10 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
         frame_pool.clone(),
         config,
     ));
+    let render_counters = Arc::new(RenderCounters::default());
     let render_task = tokio::spawn(render_loop(
         workers.clone(),
+        render_counters.clone(),
         frame_pool,
         render_fb.clone(),
         config,
@@ -213,6 +225,7 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     let publish_task = tokio::spawn(publish_statistics(
         statistics.clone(),
         workers.clone(),
+        render_counters,
         config.fps,
         statistics_information_tx,
         statistics_save_mode,
@@ -426,6 +439,7 @@ fn take_frame_buffer(frame_pool: &FramePool, pixel_count: usize) -> Vec<TimeTrac
 /// can't overwrite live pixels (a blank pixel is never "newer" than real content).
 async fn render_loop(
     workers: Workers,
+    render_counters: Arc<RenderCounters>,
     frame_pool: FramePool,
     render_fb: Arc<SimpleFrameBuffer>,
     config: WorkerConfig,
@@ -454,6 +468,7 @@ async fn render_loop(
         // Merging and drawing take milliseconds, so they run on the blocking pool instead of
         // stalling a runtime worker thread.
         let render_fb = render_fb.clone();
+        let started = Instant::now();
         let (rendered_canvas, merged_frames) = spawn_blocking(move || {
             for frame in &frames {
                 canvas.merge(frame);
@@ -463,6 +478,10 @@ async fn render_loop(
         })
         .await
         .expect("rendering the canvas panicked");
+        render_counters.renders.fetch_add(1, Relaxed);
+        render_counters
+            .render_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
 
         canvas = rendered_canvas;
         frame_pool
@@ -507,6 +526,7 @@ async fn log_metrics(metrics: Arc<CollectorMetrics>, workers: Workers) {
 async fn publish_statistics(
     statistics: SharedStatistics,
     workers: Workers,
+    render_counters: Arc<RenderCounters>,
     fps: u32,
     statistics_information_tx: broadcast::Sender<StatisticsInformationEvent>,
     save_mode: StatisticsSaveMode,
@@ -545,6 +565,8 @@ async fn publish_statistics(
                             link.information(*worker_id, statistics.latest(*worker_id))
                         })
                         .collect(),
+                    renders: render_counters.renders.load(Relaxed),
+                    render_ns: render_counters.render_ns.load(Relaxed),
                 });
                 drop(statistics);
                 // A send error just means no sink is currently subscribed; nothing to do about it.

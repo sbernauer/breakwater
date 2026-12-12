@@ -17,23 +17,26 @@ const RATE_WINDOW = 4;
 // At most this many clients (viewers) get a node of their own, the others share one.
 const MAX_CLIENTS = 20;
 const MAX_VIEWERS = 20;
-// A worker's uplink is busy (or saturated) once the collector spends this share of the time
-// receiving the worker's frames, or once less than this share of the frames arrives.
-const BUSY = { share: 0.6, fps: 0.9 };
-const SATURATED = { share: 0.85, fps: 0.5 };
+// How busy a worker is: the share of the time the collector spends receiving its frames. Close to
+// 100%, its frames can't arrive at the full rate any more, whether the network, the worker or the
+// collector is the bottleneck.
+const LOAD = { warning: 0.6, critical: 0.85 };
+// Whether a worker's frames arrive in time: less than this share of the frames arriving, or a
+// latency of this many frame periods, is a warning (critical).
+const DELIVERY = { warning: { fps: 0.95, periods: 1 }, critical: { fps: 0.5, periods: 2 } };
 
 // Layout, in CSS pixels.
 // Below this the map scrolls instead of squashing the cards.
-const MIN_WIDTH = 980;
+const MIN_WIDTH = 1000;
 const MIN_HEIGHT = 480;
 const PAD = 20;
 const TOP = 40; // room for the column titles
 const CLIENT_H = 32;
 const CLIENT_GAP = 6;
-const WORKER_H = 132;
+const WORKER_H = 150;
 const WORKER_H_COMPACT = 58;
 const WORKER_GAP = 16;
-const COLLECTOR_H = 164;
+const COLLECTOR_H = 184;
 const VIEWER_H = 26;
 const VIEWER_GAP = 6;
 
@@ -44,13 +47,21 @@ const TRAFFIC_RAMP = [
   "#519ced", "#6aabf1", "#84b9f3", "#9dc8f7", "#b6d5f8",
 ];
 const IDLE_COLOR = "#3a3a3a";
-// The uplink health is a state, so it gets the status colours - always together with a shape (see
+// Health is a state, so it gets the status colours - always together with a shape (see
 // `.status-mark`) and a label, never on their own.
-const STATUS = {
-  ok: { color: "#0aac23", label: `under ${percent(BUSY.share)} busy` },
-  busy: { color: "#fbb315", label: `${percent(BUSY.share)} to ${percent(SATURATED.share)} busy, or dropping frames` },
-  saturated: { color: "#dc3c3d", label: `${percent(SATURATED.share)} busy or more, or most frames missing` },
-  unknown: { color: "#666666", label: "measuring" },
+const STATUSES = ["ok", "warning", "critical"];
+const STATUS_COLOR = { ok: "#0aac23", warning: "#fbb315", critical: "#dc3c3d", unknown: "#666666" };
+const LOAD_LABEL = {
+  ok: `under ${percent(LOAD.warning)} busy`,
+  warning: `${percent(LOAD.warning)} to ${percent(LOAD.critical)} busy`,
+  critical: `${percent(LOAD.critical)} busy or more`,
+  unknown: "measuring",
+};
+const DELIVERY_LABEL = {
+  ok: "all frames in time",
+  warning: "some frames missing or late",
+  critical: "most frames missing or very late",
+  unknown: "measuring",
 };
 
 const view = document.getElementById("network-view");
@@ -72,6 +83,7 @@ let latest = null;
 const workerHistory = new Map();
 const viewerHistory = new Map();
 const compressionHistory = new Map();
+const renderHistory = new Map();
 
 // What's on screen, keyed by node and edge keys, see `buildModel`.
 const nodes = new Map();
@@ -110,10 +122,11 @@ on("stats", (msg) => {
     webTimestamp: web.timestamp_ns,
     workers: workers.map((w) => {
       const rates = workerRates(w, timestamp);
-      return { ...w, rates, status: uplinkStatus(rates, fps) };
+      return { ...w, rates, load: loadStatus(rates), delivery: deliveryStatus(rates, fps) };
     }),
     viewers: web.viewers.map((v) => ({ ...v, rates: viewerRates(v, web.timestamp_ns) })),
     compression: web.compression && compressionRates(web.compression, web.timestamp_ns),
+    render: renderRates(msg.cluster, timestamp),
   };
   if (isShown()) {
     render();
@@ -200,6 +213,22 @@ function viewerRates(viewer, timestamp) {
   };
 }
 
+// The collector merges the new framebuffers and draws its canvas up to `fps` times a second.
+function renderRates({ renders, render_ns: renderNs }, timestamp) {
+  const span = counterWindow(renderHistory, "render", { timestamp, connected_since_ns: 0, renders, render_ns: renderNs });
+  if (!span) {
+    return null;
+  }
+  const { delta, seconds } = span;
+  const count = delta("renders");
+  return {
+    fps: count / seconds,
+    timeNs: count > 0 ? delta("render_ns") / count : null,
+    // Same meaning as for the workers, see `LOAD`: close to 100%, it can't render at the full rate.
+    busy: delta("render_ns") / 1e9 / seconds,
+  };
+}
+
 // The web sink compresses each frame once for all viewers.
 function compressionRates(compression, timestamp) {
   const span = counterWindow(compressionHistory, "web", { timestamp, connected_since_ns: 0, ...compression });
@@ -218,43 +247,61 @@ function compressionRates(compression, timestamp) {
   };
 }
 
-function uplinkStatus(rates, targetFps) {
+function loadStatus(rates) {
   if (!rates) {
     return "unknown";
   }
-  if (rates.busy >= SATURATED.share || rates.fps < targetFps * SATURATED.fps) {
-    return "saturated";
+  if (rates.busy >= LOAD.critical) {
+    return "critical";
   }
-  if (rates.busy >= BUSY.share || rates.fps < targetFps * BUSY.fps) {
-    return "busy";
-  }
-  return "ok";
+  return rates.busy >= LOAD.warning ? "warning" : "ok";
 }
 
-// The clients of all workers, with their traffic per worker, loudest first, see `stickyOrder`.
+// A frame that misses its turn isn't lost: the next one contains its pixels, as every frame is a
+// full snapshot. Missing or late frames delay the pixels on the canvas.
+function deliveryStatus(rates, targetFps) {
+  if (!rates) {
+    return "unknown";
+  }
+  const periods = (rates.latencyNs ?? 0) / (1e9 / targetFps);
+  const below = ({ fps, periods: late }) => rates.fps < targetFps * fps || periods >= late;
+  if (below(DELIVERY.critical)) {
+    return "critical";
+  }
+  return below(DELIVERY.warning) ? "warning" : "ok";
+}
+
+// The clients of all workers, with their traffic and connections per worker, loudest first, see
+// `stickyOrder`.
 function collectClients(workers) {
   const clients = new Map();
-  const client = (ip) => {
-    if (!clients.has(ip)) {
-      clients.set(ip, { ip, bytesPerSecond: 0, connections: 0, perWorker: new Map() });
-    }
-    return clients.get(ip);
-  };
   for (const worker of workers) {
     for (const [ip, connections] of Object.entries(worker.connections_for_ip)) {
-      const c = client(ip);
-      c.connections += connections;
-      c.perWorker.set(worker.id, c.perWorker.get(worker.id) ?? 0);
+      addClientLink(clients, ip, worker.id, 0, connections);
     }
     for (const [ip, bytesPerSecond] of Object.entries(worker.bytes_per_s_for_ip)) {
-      const c = client(ip);
-      c.bytesPerSecond += bytesPerSecond;
-      c.perWorker.set(worker.id, (c.perWorker.get(worker.id) ?? 0) + bytesPerSecond);
+      addClientLink(clients, ip, worker.id, bytesPerSecond, 0);
     }
   }
   const list = stickyOrder([...clients.values()], (c) => c.ip, (c) => c.bytesPerSecond, clientOrder);
   clientOrder = list.map((c) => c.ip);
   return list;
+}
+
+// Adds traffic and connections of the client `ip` to `workerId` into `clients`.
+function addClientLink(clients, ip, workerId, bytesPerSecond, connections) {
+  if (!clients.has(ip)) {
+    clients.set(ip, { ip, bytesPerSecond: 0, connections: 0, perWorker: new Map() });
+  }
+  const client = clients.get(ip);
+  if (!client.perWorker.has(workerId)) {
+    client.perWorker.set(workerId, { bytesPerSecond: 0, connections: 0 });
+  }
+  const link = client.perWorker.get(workerId);
+  client.bytesPerSecond += bytesPerSecond;
+  client.connections += connections;
+  link.bytesPerSecond += bytesPerSecond;
+  link.connections += connections;
 }
 
 // Sorts `items` loudest first - roughly: an item only passes the one above it once it is clearly
@@ -302,7 +349,7 @@ function buildModel(width, height) {
   const clientW = clamp(W * 0.17, 190, 240);
   const workerW = clamp(W * 0.21, 200, 290);
   const collectorW = clamp(W * 0.18, 220, 260);
-  const viewerW = clamp(W * 0.14, 160, 210);
+  const viewerW = clamp(W * 0.15, 190, 230);
   // Equal gaps between the four columns.
   const gap = (W - 2 * PAD - clientW - workerW - collectorW - viewerW) / 3;
   const clientX = PAD;
@@ -332,27 +379,33 @@ function buildModel(width, height) {
   const fit = (h, gap) => Math.max(1, Math.floor((availH + gap) / (h + gap)));
   const clients = collectClients(workers);
   const shown = fold(clients, Math.min(MAX_CLIENTS, fit(CLIENT_H, CLIENT_GAP)), (rest) => {
-    const others = { ip: null, count: rest.length, bytesPerSecond: 0, connections: 0, perWorker: new Map() };
+    const merged = new Map();
     for (const c of rest) {
-      others.bytesPerSecond += c.bytesPerSecond;
-      others.connections += c.connections;
-      for (const [id, bytesPerSecond] of c.perWorker) {
-        others.perWorker.set(id, (others.perWorker.get(id) ?? 0) + bytesPerSecond);
+      for (const [id, link] of c.perWorker) {
+        addClientLink(merged, null, id, link.bytesPerSecond, link.connections);
       }
     }
-    return others;
+    const others = merged.get(null) ?? { ip: null, bytesPerSecond: 0, connections: 0, perWorker: new Map() };
+    return { ...others, count: rest.length };
   }, (c) => c.ip === yourIp);
   stack(shown.length, CLIENT_H, CLIENT_GAP).forEach((y, i) => {
     const c = shown[i];
     const key = c.ip === null ? "c:*" : `c:${c.ip}`;
     model.nodes.push({ key, kind: "client", data: c, x: clientX, y, w: clientW, h: CLIENT_H });
-    for (const [id, bytesPerSecond] of c.perWorker) {
-      model.edges.push({ key: `${key}>w:${id}`, kind: "client", from: key, to: `w:${id}`, bitsPerSecond: bytesPerSecond * 8 });
+    for (const [id, link] of c.perWorker) {
+      model.edges.push({
+        key: `${key}>w:${id}`,
+        kind: "client",
+        from: key,
+        to: `w:${id}`,
+        bitsPerSecond: link.bytesPerSecond * 8,
+        connections: link.connections,
+      });
     }
   });
 
   const [collectorY] = stack(1, COLLECTOR_H, 0);
-  const collector = { workers, viewers: latest.viewers, compression: latest.compression };
+  const collector = { workers, viewers: latest.viewers, compression: latest.compression, render: latest.render };
   model.nodes.push({ key: "collector", kind: "collector", data: collector, x: collectorX, y: collectorY, w: collectorW, h: COLLECTOR_H });
   for (const worker of workers) {
     model.edges.push({
@@ -426,7 +479,7 @@ function renderKpis() {
     [measured.length ? fmtBits(measured.reduce((sum, w) => sum + w.rates.bitsPerSecond, 0)) : "–", "to the collector"],
     [fmtBits(viewersBitsPerSecond(latest.viewers)), "to viewers"],
     [fmtDuration(max(measured.map((w) => w.rates.latencyNs).filter((v) => v !== null))), "highest frame latency"],
-    [percent(max(measured.map((w) => w.rates.busy))), "busiest uplink"],
+    [percent(max(measured.map((w) => w.rates.busy))), "busiest worker"],
   ];
   kpisEl.replaceChildren(...items.map(([value, label]) => el("div", "net-kpi", [el("span", "v", value), el("span", "l", label)])));
 }
@@ -507,16 +560,19 @@ function fillNode(node, spec) {
     const { rates } = data;
     const clientCount = Object.keys(data.connections_for_ip).length;
     nodeEl.classList.toggle("compact", spec.compact);
-    nodeEl.setAttribute("aria-label", `Worker ${hostOf(data.address)}`);
+    nodeEl.dataset.load = data.load;
+    nodeEl.setAttribute("aria-label", `Worker ${hostOf(data.address)}, ${LOAD_LABEL[data.load]}`);
     nodeEl.replaceChildren(
-      el("div", "head", [statusMark(data.status), el("span", "host", hostOf(data.address)), el("span", "id", data.id.slice(0, 8))]),
+      el("div", "head", [statusMark(data.load, LOAD_LABEL[data.load]), el("span", "host", hostOf(data.address)), el("span", "id", data.id.slice(0, 8))]),
       el("div", "headline", [
         el("span", "big", fmtBits(data.bytes_per_s * 8)),
         el("span", "dim", `from ${clientCount} ${clientCount === 1 ? "client" : "clients"}`),
       ]),
       el("dl", "metrics", [
+        metric("connections", String(data.connections)),
+        metric("up", fmtUptime((latest.timestamp - data.connected_since_ns) / 1e9)),
         metric("frames", rates ? `${Math.round(rates.fps)}/${latest.fps} fps` : "–"),
-        metric("uplink", rates ? `${percent(rates.busy)} busy` : "–"),
+        metric("busy", rates ? percent(rates.busy) : "–"),
         metric("latency", fmtDuration(rates?.latencyNs)),
         metric("receive", fmtDuration(rates?.recvNs)),
       ]),
@@ -532,16 +588,20 @@ function fillNode(node, spec) {
     // The column title already says that these are viewers, so the row only needs to tell them apart.
     let label = el("span", "name", isSelf ? "You" : `${data.count} more`);
     if (data.id !== null && !isSelf) {
-      label = el("span", "name id", data.id.slice(0, 4));
+      label = data.browser === "Other" && data.os === "Other"
+        ? el("span", "name id", data.id.slice(0, 4))
+        : el("span", "name", `${data.browser}, ${data.os}`);
     }
     nodeEl.replaceChildren(dot, label, el("span", "rate", rate));
   } else {
-    const { workers, viewers, compression } = data;
+    const { workers, viewers, compression, render } = data;
     const total = workers.reduce((sum, w) => sum + (w.rates?.bitsPerSecond ?? 0), 0);
     const compressing = compression?.fps > 0;
-    nodeEl.setAttribute("aria-label", "Collector");
+    const load = loadStatus(render);
+    nodeEl.dataset.load = load;
+    nodeEl.setAttribute("aria-label", `Collector, ${LOAD_LABEL[load]}`);
     nodeEl.replaceChildren(
-      el("div", "head", [el("span", "host", "Collector")]),
+      el("div", "head", [statusMark(load, LOAD_LABEL[load]), el("span", "host", "Collector")]),
       el("div", "headline", [
         el("span", "big", fmtBits(total)),
         el("span", "dim", `from ${workers.length} ${workers.length === 1 ? "worker" : "workers"}`),
@@ -552,6 +612,8 @@ function fillNode(node, spec) {
       ]),
       el("div", "dim", resolution ? `${resolution.width}×${resolution.height} canvas at ${latest.fps} fps` : ""),
       el("dl", "metrics", [
+        metric("renders", render ? `${Math.round(render.fps)}/${latest.fps} fps` : "–"),
+        metric("busy", render ? percent(render.busy) : "–"),
         metric("compress", compressing ? fmtDuration(compression.timeNs) : "idle"),
         metric("ratio", compressing && compression.ratio ? `${fmtRatio(compression.ratio)}×` : "–"),
       ]),
@@ -574,9 +636,9 @@ function metric(label, value) {
   return el("div", null, [el("dt", null, label), el("dd", null, value)]);
 }
 
-function statusMark(status) {
+function statusMark(status, label) {
   const mark = el("span", `status-mark ${status}`);
-  mark.title = `Uplink ${STATUS[status].label}`;
+  mark.title = label;
   return mark;
 }
 
@@ -590,7 +652,7 @@ function syncEdges(model) {
       edges.set(spec.key, edge);
     }
     Object.assign(edge, spec);
-    const color = spec.kind === "uplink" ? STATUS[spec.worker.status].color : trafficColor(spec.bitsPerSecond);
+    const color = spec.kind === "uplink" ? STATUS_COLOR[spec.worker.delivery] : trafficColor(spec.bitsPerSecond);
     const width = edgeWidth(spec.bitsPerSecond);
     edge.base.setAttribute("stroke", color);
     edge.base.setAttribute("stroke-width", width);
@@ -604,9 +666,9 @@ function syncEdges(model) {
     edge.packets.style.visibility = edge.speed > 0 ? "" : "hidden";
     edge.g.classList.toggle("idle", edge.speed === 0);
     if (edge.label) {
-      const { rates } = spec.worker;
+      const { rates, delivery } = spec.worker;
       edge.label.replaceChildren(
-        el("strong", null, rates ? percent(rates.busy) : "–"),
+        statusMark(delivery, DELIVERY_LABEL[delivery]),
         el("span", null, rates ? fmtBits(rates.bitsPerSecond) : "measuring"),
       );
     }
@@ -815,13 +877,18 @@ function fillTooltip() {
     const worker = nodes.get(edge.to)?.data;
     title = `${client?.ip ?? "Other clients"} to ${worker ? hostOf(worker.address) : "worker"}`;
     rows.push([fmtBits(edge.bitsPerSecond), "Pixelflut traffic"]);
+    rows.push([String(edge.connections), edge.connections === 1 ? "connection" : "connections"]);
   } else if (edge?.kind === "uplink") {
-    const { rates } = edge.worker;
+    const { rates, delivery } = edge.worker;
+    const period = 1e9 / latest.fps;
     title = `${hostOf(edge.worker.address)} to the collector`;
+    rows.push([DELIVERY_LABEL[delivery], ""]);
     rows.push([rates ? fmtBits(rates.bitsPerSecond) : "–", "framebuffers"]);
-    rows.push([rates ? percent(rates.busy) : "–", "of the time spent receiving them"]);
-    rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", `of ${latest.fps} fps`]);
-    rows.push([STATUS[edge.worker.status].label, "uplink"]);
+    rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", `of ${latest.fps} fps arriving`]);
+    if (rates?.latencyNs != null) {
+      rows.push([fmtDuration(rates.latencyNs), `average latency, ${(rates.latencyNs / period).toFixed(2)} frame periods`]);
+    }
+    note = `In time means within one frame period (${fmtDuration(period)}).`;
   } else if (edge?.kind === "viewer") {
     const viewer = nodes.get(edge.to)?.data;
     title = `Collector to ${viewer ? viewerName(viewer) : "viewer"}`;
@@ -832,6 +899,7 @@ function fillTooltip() {
     title = viewerName(v);
     rows.push([fmtBits(rates?.bitsPerSecond ?? 0), "web UI traffic"]);
     if (v.id !== null) {
+      rows.push([v.browser, `on ${v.os}`]);
       const encoderFps = latest.compression?.fps ?? 0;
       rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", rates?.fps > 0 ? `of ${encoderFps.toFixed(1)} fps of the canvas` : "no canvas, e.g. on this tab"]);
       if (rates?.skippedShare > 0) {
@@ -846,9 +914,10 @@ function fillTooltip() {
     title = c.ip ?? `${c.count} more clients`;
     rows.push([fmtBits(c.bytesPerSecond * 8), "Pixelflut traffic"]);
     rows.push([String(c.connections), c.connections === 1 ? "connection" : "connections"]);
-    for (const [id, bytesPerSecond] of c.perWorker) {
+    for (const [id, link] of c.perWorker) {
       const worker = nodes.get(`w:${id}`)?.data;
-      rows.push([fmtBits(bytesPerSecond * 8), `to worker ${worker ? hostOf(worker.address) : id.slice(0, 8)}`]);
+      const connections = `${link.connections} ${link.connections === 1 ? "connection" : "connections"}`;
+      rows.push([fmtBits(link.bytesPerSecond * 8), `over ${connections} to worker ${worker ? hostOf(worker.address) : id.slice(0, 8)}`]);
     }
   } else if (node?.kind === "worker") {
     const w = node.data;
@@ -858,18 +927,22 @@ function fillTooltip() {
     rows.push([fmtBits(w.bytes_per_s * 8), `from ${w.connections} ${w.connections === 1 ? "connection" : "connections"}`]);
     rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", `of ${latest.fps} fps arriving`]);
     rows.push([rates ? fmtBits(rates.bitsPerSecond) : "–", "to the collector"]);
-    rows.push([rates ? percent(rates.busy) : "–", "of the time spent receiving frames"]);
+    rows.push([rates ? percent(rates.busy) : "–", "busy: the share of the time the collector spends receiving its frames"]);
     rows.push([fmtDuration(rates?.recvNs), "receive time per frame"]);
     rows.push([fmtDuration(rates?.latencyNs), "average frame latency"]);
     rows.push([fmtUptime((latest.timestamp - w.connected_since_ns) / 1e9), "connected"]);
-    note = "The latency compares the worker's clock with the collector's, so it is only right if both are in sync, e.g. via NTP.";
   } else if (node?.kind === "collector") {
-    const { workers, viewers, compression } = node.data;
+    const { workers, viewers, compression, render } = node.data;
     title = "Collector";
     rows.push([fmtBits(workers.reduce((sum, w) => sum + (w.rates?.bitsPerSecond ?? 0), 0)), "framebuffers received"]);
     rows.push([String(workers.length), workers.length === 1 ? "worker" : "workers"]);
     if (resolution) {
       rows.push([`${resolution.width}×${resolution.height}`, `canvas at ${latest.fps} fps`]);
+    }
+    if (render) {
+      rows.push([`${render.fps.toFixed(1)} fps`, `of ${latest.fps} fps rendered, i.e. new frames merged and drawn`]);
+      rows.push([fmtDuration(render.timeNs), "per render"]);
+      rows.push([percent(render.busy), "busy: the share of the time spent rendering"]);
     }
     rows.push([fmtBits(viewersBitsPerSecond(viewers)), `to ${viewers.length} ${viewers.length === 1 ? "viewer" : "viewers"}`]);
     if (compression?.fps > 0) {
@@ -915,13 +988,18 @@ function renderLegend() {
   ramp.style.background = `linear-gradient(to right, ${TRAFFIC_RAMP.join(", ")})`;
   legendEl.replaceChildren(
     el("div", "group", [el("span", "name", "Traffic"), el("span", null, "1 Mbit/s"), ramp, el("span", null, "10 Gbit/s")]),
-    el("div", "group", [
-      el("span", "name", "Worker uplink"),
-      ...["ok", "busy", "saturated"].map((status) => el("span", "status", [statusMark(status), el("span", null, STATUS[status].label)])),
-    ]),
+    statusLegend("Worker", LOAD_LABEL),
+    statusLegend("Frames to the collector", DELIVERY_LABEL),
   );
 }
 renderLegend();
+
+function statusLegend(name, labels) {
+  return el("div", "group", [
+    el("span", "name", name),
+    ...STATUSES.map((status) => el("span", "status", [statusMark(status, labels[status]), el("span", null, labels[status])])),
+  ]);
+}
 
 onTabChange((tab) => {
   if (tab === "network") {

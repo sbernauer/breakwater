@@ -9,6 +9,7 @@ use axum::{
         ConnectInfo, Query, State, WebSocketUpgrade,
         ws::{Message, Utf8Bytes, WebSocket},
     },
+    http::{HeaderMap, header::USER_AGENT},
     response::Response,
 };
 use futures::{SinkExt, StreamExt, stream::SplitSink};
@@ -17,7 +18,7 @@ use tracing::trace;
 
 use crate::sinks::web::{
     state::{ChatRateLimiter, WebState},
-    web_stats::ViewerCounters,
+    web_stats::{Agent, ViewerCounters},
 };
 
 /// Maximum length (in characters) of a chat username and message. Enforced server-side so a crafted
@@ -90,10 +91,19 @@ pub const FRONTEND_FILES: &[(&str, &str, &str)] = &[
 /// struct, so that a malformed query string doesn't fail the request.
 type ViewerQuery = Query<HashMap<String, String>>;
 
+fn agent(headers: &HeaderMap) -> Agent {
+    Agent::from_user_agent(
+        headers
+            .get(USER_AGENT)
+            .and_then(|value| value.to_str().ok()),
+    )
+}
+
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(who): ConnectInfo<SocketAddr>,
     Query(query): ViewerQuery,
+    headers: HeaderMap,
     State(state): State<WebState>,
 ) -> Response {
     // `to_canonical` turns IPv4-mapped IPv6 addresses (which is what we get for legacy IP clients on
@@ -103,14 +113,21 @@ pub async fn ws_handler(
     let ip = who.ip().to_canonical();
 
     let viewer_id = query.get("viewer").cloned();
+    let agent = agent(&headers);
 
-    ws.on_upgrade(move |socket| handle_socket(socket, ip, viewer_id, state))
+    ws.on_upgrade(move |socket| handle_socket(socket, ip, viewer_id, agent, state))
 }
 
 /// Serves the JSON messages (hello, statistics and chat) of one client. Frames have their own
 /// websocket, see [`frames_ws_handler`].
-async fn handle_socket(socket: WebSocket, ip: IpAddr, viewer_id: Option<String>, state: WebState) {
-    let viewer = state.web_stats.join(viewer_id.as_deref());
+async fn handle_socket(
+    socket: WebSocket,
+    ip: IpAddr,
+    viewer_id: Option<String>,
+    agent: Agent,
+    state: WebState,
+) {
+    let viewer = state.web_stats.join(viewer_id.as_deref(), agent);
     // Split so we can read incoming chat messages and write outgoing stats/chat concurrently.
     let (mut sender, mut receiver) = socket.split();
 
@@ -203,16 +220,23 @@ async fn send_json(
 pub async fn frames_ws_handler(
     ws: WebSocketUpgrade,
     Query(query): ViewerQuery,
+    headers: HeaderMap,
     State(state): State<WebState>,
 ) -> Response {
     let viewer_id = query.get("viewer").cloned();
-    ws.on_upgrade(move |socket| handle_frames_socket(socket, viewer_id, state))
+    let agent = agent(&headers);
+    ws.on_upgrade(move |socket| handle_frames_socket(socket, viewer_id, agent, state))
 }
 
 /// Sends every compressed frame to the client. The frames are only encoded while at least one
 /// client is subscribed, see `WebSink::encode_loop`.
-async fn handle_frames_socket(socket: WebSocket, viewer_id: Option<String>, state: WebState) {
-    let viewer = state.web_stats.join(viewer_id.as_deref());
+async fn handle_frames_socket(
+    socket: WebSocket,
+    viewer_id: Option<String>,
+    agent: Agent,
+    state: WebState,
+) {
+    let viewer = state.web_stats.join(viewer_id.as_deref(), agent);
     let (mut sender, mut receiver) = socket.split();
     let mut frame_rx = state.frame_tx.subscribe();
 

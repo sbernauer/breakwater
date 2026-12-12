@@ -59,10 +59,10 @@ The Web UI is then available at `http://<your-server>:8080`.
 Use `--web-listen-address` to bind somewhere else, the argument can be repeated in case you need to
 bind to multiple addresses explicitly.
 
-On a breakwater-deich collector, the Web UI has a second tab, Network, showing which clients send to which worker, how busy each worker's link to the collector is, and how much the web sink sends to each viewer.
-Viewers are shown without their IP addresses.
+On a breakwater-deich collector, the Web UI has a second tab, Network, showing which clients send to which worker, whether each worker's frames reach the collector in time, and how much the web sink sends to each viewer.
+Viewers are shown with the family of their browser and operating system, but without their IP addresses.
 Open `http://<your-server>:8080/#network` to go straight to it, e.g. on a beamer.
-The frame latency it shows compares the worker's clock with the collector's, so it is only right if both are in sync, e.g. via NTP.
+The frame latency it shows compares the worker's clock with the collector's, so it is only right if both are in sync, e.g. via PTP or NTP.
 
 Alternatively you can start a VNC server and connect any VNC client to it.
 You may need to install some additional packages with `sudo apt install clang pkg-config libvncserver-dev`

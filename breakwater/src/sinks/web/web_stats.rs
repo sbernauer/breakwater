@@ -3,7 +3,8 @@
 //!
 //! A viewer is one open web UI. The page makes up an id and sends it on both of its websockets, so
 //! that its frames and its JSON messages count together. Viewers are only ever published by this
-//! id, never by IP address: unlike the Pixelflut clients, viewers only watch.
+//! id and the families of their browser and operating system (see [`Agent`]), never by IP address:
+//! unlike the Pixelflut clients, viewers only watch.
 //!
 //! All counters are cumulative, the web UI computes the rates. They are read without a lock, so a
 //! snapshot can be off by the frame that is just being recorded, which doesn't matter over the
@@ -48,10 +49,58 @@ struct ViewerEntry {
     counters: Arc<ViewerCounters>,
 }
 
+/// The browser and operating system of a viewer, as coarse families from its `User-Agent` header.
+/// Only these names are published, never the header itself, which tells a lot more about a viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Agent {
+    pub browser: &'static str,
+    pub os: &'static str,
+}
+
+impl Agent {
+    pub fn from_user_agent(user_agent: Option<&str>) -> Self {
+        let user_agent = user_agent.unwrap_or_default();
+        let has = |needle: &str| user_agent.contains(needle);
+        // The order matters, as browsers also name the ones they are compatible with: Edge and Opera
+        // claim to be Chrome, Chrome claims to be Safari, Android claims to be Linux and iOS to be
+        // like macOS.
+        let browser = if has("Edg/") || has("EdgA/") || has("EdgiOS/") {
+            "Edge"
+        } else if has("OPR/") || has("Opera") {
+            "Opera"
+        } else if has("Firefox/") || has("FxiOS/") {
+            "Firefox"
+        } else if has("Chrome/") || has("CriOS/") {
+            "Chrome"
+        } else if has("Safari/") {
+            "Safari"
+        } else {
+            "Other"
+        };
+        let os = if has("Android") {
+            "Android"
+        } else if has("iPhone") || has("iPad") || has("iPod") {
+            "iOS"
+        } else if has("CrOS") {
+            "ChromeOS"
+        } else if has("Windows") {
+            "Windows"
+        } else if has("Macintosh") || has("Mac OS X") {
+            "macOS"
+        } else if has("Linux") || has("X11") {
+            "Linux"
+        } else {
+            "Other"
+        };
+        Self { browser, os }
+    }
+}
+
 /// What one viewer received since it connected.
 #[derive(Debug)]
 pub struct ViewerCounters {
     connected_since_ns: u64,
+    agent: Agent,
     frames: AtomicU64,
     frame_bytes: AtomicU64,
     skipped_frames: AtomicU64,
@@ -59,9 +108,10 @@ pub struct ViewerCounters {
 }
 
 impl ViewerCounters {
-    fn new() -> Self {
+    fn new(agent: Agent) -> Self {
         Self {
             connected_since_ns: get_current_ns_since_unix_epoch(),
+            agent,
             frames: AtomicU64::new(0),
             frame_bytes: AtomicU64::new(0),
             skipped_frames: AtomicU64::new(0),
@@ -115,8 +165,8 @@ impl WebStats {
     /// Registers a websocket of a viewer, until the returned guard is dropped.
     ///
     /// `id` comes from the client. If it isn't a valid viewer id (see [`is_valid_viewer_id`]), the
-    /// connection counts as a viewer of its own.
-    pub fn join(self: &Arc<Self>, id: Option<&str>) -> ViewerGuard {
+    /// connection counts as a viewer of its own. The viewer keeps the `agent` of its first websocket.
+    pub fn join(self: &Arc<Self>, id: Option<&str>, agent: Agent) -> ViewerGuard {
         let id = match id.filter(|id| is_valid_viewer_id(id)) {
             Some(id) => id.to_owned(),
             // Can't collide with a valid id, which only has hex digits.
@@ -125,7 +175,7 @@ impl WebStats {
         let mut viewers = self.viewers.lock().expect("viewers mutex poisoned");
         let entry = viewers.entry(id.clone()).or_insert_with(|| ViewerEntry {
             connections: 0,
-            counters: Arc::new(ViewerCounters::new()),
+            counters: Arc::new(ViewerCounters::new(agent)),
         });
         entry.connections += 1;
         ViewerGuard {
@@ -160,6 +210,8 @@ impl WebStats {
                 ViewerSnapshot {
                     id: id.clone(),
                     connected_since_ns: counters.connected_since_ns,
+                    browser: counters.agent.browser,
+                    os: counters.agent.os,
                     frames: counters.frames.load(Relaxed),
                     frame_bytes: counters.frame_bytes.load(Relaxed),
                     skipped_frames: counters.skipped_frames.load(Relaxed),
@@ -210,6 +262,8 @@ pub struct ViewerSnapshot {
     pub id: String,
     /// Changes when the viewer reconnects, which also resets its counters.
     pub connected_since_ns: u64,
+    pub browser: &'static str,
+    pub os: &'static str,
     pub frames: u64,
     pub frame_bytes: u64,
     pub skipped_frames: u64,
@@ -220,6 +274,11 @@ pub struct ViewerSnapshot {
 mod tests {
     use super::*;
 
+    const AGENT: Agent = Agent {
+        browser: "Firefox",
+        os: "Linux",
+    };
+
     fn viewer<'a>(snapshot: &'a WebStatsSnapshot, id: &str) -> Option<&'a ViewerSnapshot> {
         snapshot.viewers.iter().find(|viewer| viewer.id == id)
     }
@@ -227,8 +286,8 @@ mod tests {
     #[test]
     fn both_websockets_of_a_viewer_count_together() {
         let stats = Arc::new(WebStats::default());
-        let frames = stats.join(Some("abc123"));
-        let events = stats.join(Some("abc123"));
+        let frames = stats.join(Some("abc123"), AGENT);
+        let events = stats.join(Some("abc123"), AGENT);
         frames.record_frame(1000);
         frames.record_skipped_frames(2);
         events.record_json(50);
@@ -245,8 +304,8 @@ mod tests {
     #[test]
     fn a_viewer_leaves_with_its_last_websocket() {
         let stats = Arc::new(WebStats::default());
-        let frames = stats.join(Some("abc123"));
-        let events = stats.join(Some("abc123"));
+        let frames = stats.join(Some("abc123"), AGENT);
+        let events = stats.join(Some("abc123"), AGENT);
 
         drop(frames);
         assert!(viewer(&stats.snapshot(), "abc123").is_some());
@@ -259,12 +318,12 @@ mod tests {
         let stats = Arc::new(WebStats::default());
         let too_long = "a".repeat(MAX_VIEWER_ID_LEN + 1);
         let _guards = [
-            stats.join(None),
-            stats.join(Some("")),
-            stats.join(Some("ABC123")),
-            stats.join(Some("1.2.3.4")),
-            stats.join(Some(&too_long)),
-            stats.join(Some(&"a".repeat(MAX_VIEWER_ID_LEN))),
+            stats.join(None, AGENT),
+            stats.join(Some(""), AGENT),
+            stats.join(Some("ABC123"), AGENT),
+            stats.join(Some("1.2.3.4"), AGENT),
+            stats.join(Some(&too_long), AGENT),
+            stats.join(Some(&"a".repeat(MAX_VIEWER_ID_LEN)), AGENT),
         ];
 
         let snapshot = stats.snapshot();
@@ -285,5 +344,73 @@ mod tests {
         assert_eq!(compression.raw_bytes, 8000);
         assert_eq!(compression.compressed_bytes, 1500);
         assert_eq!(compression.compress_ns, 5_000_000);
+    }
+
+    #[test]
+    fn a_viewer_keeps_the_agent_of_its_first_websocket() {
+        let stats = Arc::new(WebStats::default());
+        let _events = stats.join(Some("abc123"), AGENT);
+        let _frames = stats.join(Some("abc123"), Agent::from_user_agent(None));
+
+        let snapshot = stats.snapshot();
+        let viewer = viewer(&snapshot, "abc123").unwrap();
+        assert_eq!((viewer.browser, viewer.os), ("Firefox", "Linux"));
+    }
+
+    #[test]
+    fn recognizes_browser_and_os_families() {
+        let cases = [
+            (
+                "Mozilla/5.0 (X11; Linux x86_64; rv:139.0) Gecko/20100101 Firefox/139.0",
+                ("Firefox", "Linux"),
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+                ("Chrome", "Windows"),
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36 Edg/137.0.0.0",
+                ("Edge", "Windows"),
+            ),
+            (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15",
+                ("Safari", "macOS"),
+            ),
+            (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1",
+                ("Safari", "iOS"),
+            ),
+            (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/139.0 Mobile/15E148 Safari/605.1.15",
+                ("Firefox", "iOS"),
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36",
+                ("Chrome", "Android"),
+            ),
+            (
+                "Mozilla/5.0 (X11; CrOS x86_64 16181.61.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36",
+                ("Chrome", "ChromeOS"),
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36 OPR/120.0.0.0",
+                ("Opera", "Windows"),
+            ),
+            ("curl/8.14.1", ("Other", "Other")),
+        ];
+        for (user_agent, (browser, os)) in cases {
+            assert_eq!(
+                Agent::from_user_agent(Some(user_agent)),
+                Agent { browser, os },
+                "{user_agent}"
+            );
+        }
+        assert_eq!(
+            Agent::from_user_agent(None),
+            Agent {
+                browser: "Other",
+                os: "Other"
+            }
+        );
     }
 }

@@ -98,9 +98,14 @@ pub struct ClusterInformation {
     /// The collector's clock (ns since the UNIX epoch) when it took this snapshot. The web UI
     /// computes rates from the cumulative worker counters over the time between two snapshots.
     pub timestamp_ns: u64,
-    /// The frame rate the workers send their framebuffers at.
+    /// The frame rate the workers send their framebuffers at, and the collector renders at.
     pub fps: u32,
     pub workers: Vec<WorkerInformation>,
+    /// How often the collector merged new framebuffers into its canvas and drew it.
+    pub renders: u64,
+    /// Total time spent on these renders. Its increase over the elapsed time is how busy rendering
+    /// keeps the collector: close to 100%, it renders less often than `fps`.
+    pub render_ns: u64,
 }
 
 /// One worker as the collector sees it.
