@@ -294,6 +294,10 @@ async fn accept_workers(
                 continue;
             }
         };
+        // On a dual-stack listener, IPv4 workers show up as IPv4-mapped IPv6 addresses
+        // (`::ffff:10.0.0.11`). Turn them back into plain IPv4 addresses for the logs and the
+        // network map, just like the Pixelflut server does for its clients.
+        let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
 
         // The JoinSet keeps finished tasks until they are joined, so reap them here.
         while connections.try_join_next().is_some() {}
