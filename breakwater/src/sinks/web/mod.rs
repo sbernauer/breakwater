@@ -34,6 +34,7 @@ mod cli_args;
 mod compression;
 mod http_api;
 mod state;
+mod web_stats;
 
 /// Number of recent frames over which the average compression duration is computed for logging.
 const COMPRESSION_TIME_WINDOW_SIZE: usize = 100;
@@ -109,6 +110,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> WebSink<FB> {
             width: fb.get_width(),
             height: fb.get_height(),
             advertised_endpoints,
+            web_stats: Arc::default(),
         };
 
         Ok(Self {
@@ -142,6 +144,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for WebSin
         // traffic per IP.
         let mut statistics_information_rx = self.statistics_information_rx.resubscribe();
         let stats_tx = self.state.stats_tx.clone();
+        let web_stats = self.state.web_stats.clone();
         let stats_task = tokio::spawn(async move {
             loop {
                 match statistics_information_rx.recv().await {
@@ -149,6 +152,19 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for WebSin
                         Ok(mut value) => {
                             if let Some(object) = value.as_object_mut() {
                                 object.insert("type".to_owned(), "stats".into());
+                                // Only the network map shows these, and it only exists for a
+                                // distributed setup. This keeps the per-viewer list, which every
+                                // viewer receives, off standalone breakwater.
+                                if info.cluster.is_some() {
+                                    match serde_json::to_value(web_stats.snapshot()) {
+                                        Ok(web) => {
+                                            object.insert("web".to_owned(), web);
+                                        }
+                                        Err(err) => {
+                                            warn!(%err, "failed to serialize web statistics to JSON");
+                                        }
+                                    }
+                                }
                             }
                             // Ignore the error: it only means no clients are currently connected.
                             let _ = stats_tx.send(Utf8Bytes::from(value.to_string()));
@@ -348,6 +364,11 @@ impl<FB: FrameBuffer + PixelColorBytes> WebSink<FB> {
         for chunk in &compressed_chunks {
             message.extend_from_slice(chunk);
         }
+        self.state.web_stats.record_compression(
+            self.frame_buf.len(),
+            message.len(),
+            compression_time,
+        );
 
         trace!(
             raw_bytes = self.frame_buf.len(),
