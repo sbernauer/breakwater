@@ -151,6 +151,22 @@ html, body {
   background: var(--accent);
 }
 
+/* Viewers: one compact row each, with a dot in the colour of their traffic. */
+.net-node.viewer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border-radius: 13px;
+  font-size: 12px;
+}
+.net-node.viewer .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
+.net-node.viewer .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.net-node.viewer .rate { color: var(--text-dim); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.net-node.viewer.self { border-color: var(--accent); }
+.net-node.viewer .name.id { font-family: monospace; }
+.net-node.viewer.others .name { color: var(--text-dim); }
+
 .net-node.worker,
 .net-node.collector {
   display: flex;
@@ -187,7 +203,8 @@ html, body {
 }
 .net-node .metrics div { display: flex; justify-content: space-between; gap: 6px; }
 .net-node .metrics dt { color: var(--text-dim); }
-.net-node .metrics dd { margin: 0; font-variant-numeric: tabular-nums; }
+.net-node .metrics dd { margin: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.net-node.collector .metrics { grid-template-columns: auto auto; justify-content: start; }
 
 /* The uplink state: a shape and a colour, so that it never relies on colour alone. */
 .status-mark {

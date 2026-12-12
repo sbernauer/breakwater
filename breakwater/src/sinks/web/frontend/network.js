@@ -1,20 +1,22 @@
-// The network map: the Pixelflut clients, the workers they send their pixels to, and the collector
-// that merges the workers' canvases, plus the traffic between them. Only shown for a distributed
-// setup (breakwater-deich), see `tabs.js`.
+// The network map: the Pixelflut clients, the workers they send their pixels to, the collector that
+// merges the workers' canvases, and the viewers watching it in the web UI, plus the traffic between
+// them. Only shown for a distributed setup (breakwater-deich), see `tabs.js`.
 //
-// For every worker the server sends cumulative counters (frames, bytes, time spent receiving frames
-// and the summed latency) together with the collector's clock, so we compute the rates here, over
-// the last few snapshots. The clients' rates come ready-made from the workers' own statistics.
+// For the workers, the viewers and the web sink's compression the server sends cumulative counters
+// together with its clock, so we compute the rates here, over the last few snapshots. The clients'
+// rates come ready-made from the workers' own statistics.
 
 import { on, onConnectionChange } from "./connection.js";
 import { activeTab, onTabChange } from "./tabs.js";
+import { viewerId } from "./util.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-// The worker rates are computed over this many snapshots, i.e. about as many seconds.
+// The rates are computed over this many snapshots, i.e. about as many seconds.
 const RATE_WINDOW = 4;
-// At most this many clients get a node of their own, the others share one.
+// At most this many clients (viewers) get a node of their own, the others share one.
 const MAX_CLIENTS = 20;
+const MAX_VIEWERS = 20;
 // A worker's uplink is busy (or saturated) once the collector spends this share of the time
 // receiving the worker's frames, or once less than this share of the frames arrives.
 const BUSY = { share: 0.6, fps: 0.9 };
@@ -22,7 +24,7 @@ const SATURATED = { share: 0.85, fps: 0.5 };
 
 // Layout, in CSS pixels.
 // Below this the map scrolls instead of squashing the cards.
-const MIN_WIDTH = 760;
+const MIN_WIDTH = 980;
 const MIN_HEIGHT = 480;
 const PAD = 20;
 const TOP = 40; // room for the column titles
@@ -31,10 +33,12 @@ const CLIENT_GAP = 6;
 const WORKER_H = 132;
 const WORKER_H_COMPACT = 58;
 const WORKER_GAP = 16;
-const COLLECTOR_H = 108;
+const COLLECTOR_H = 164;
+const VIEWER_H = 26;
+const VIEWER_GAP = 6;
 
-// Client traffic is a magnitude, so it gets one hue, from dark (about 1 Mbit/s, close to the
-// surface) to light (10 Gbit/s and more).
+// Traffic is a magnitude, so it gets one hue, from dark (about 1 Mbit/s, close to the surface) to
+// light (10 Gbit/s and more).
 const TRAFFIC_RAMP = [
   "#0f4a96", "#1757ac", "#1b64be", "#2370cd", "#257de0", "#338ced",
   "#519ced", "#6aabf1", "#84b9f3", "#9dc8f7", "#b6d5f8",
@@ -62,10 +66,12 @@ const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 
 let yourIp = null;
 let resolution = null;
-// The latest cluster snapshot plus the rates we derived for its workers.
+// The latest snapshot plus the rates we derived for its workers, viewers and compression.
 let latest = null;
-// Per worker id, the last few counter snapshots the rates are computed from.
-const history = new Map();
+// The last few counter snapshots the rates are computed from, see `counterWindow`.
+const workerHistory = new Map();
+const viewerHistory = new Map();
+const compressionHistory = new Map();
 
 // What's on screen, keyed by node and edge keys, see `buildModel`.
 const nodes = new Map();
@@ -75,8 +81,9 @@ const columnTitles = {};
 let focusKey = null;
 // Set when the edges have to follow nodes that got new positions or sizes.
 let geometryDirty = false;
-// The client IPs in the order they were shown last time, see `collectClients`.
+// The clients (viewers) in the order they were shown last time, see `stickyOrder`.
 let clientOrder = [];
+let viewerOrder = [];
 
 // =====================================================================
 // Data
@@ -92,36 +99,63 @@ on("stats", (msg) => {
     return;
   }
   const { timestamp_ns: timestamp, fps, workers } = msg.cluster;
-  const ids = new Set(workers.map((w) => w.id));
-  for (const id of history.keys()) {
-    if (!ids.has(id)) {
-      history.delete(id);
-    }
-  }
+  forgetOthers(workerHistory, workers.map((w) => w.id));
+  // Only sent while the web sink runs, see `web_stats.rs`.
+  const web = msg.web ?? { timestamp_ns: 0, viewers: [], compression: null };
+  forgetOthers(viewerHistory, web.viewers.map((v) => v.id));
   latest = {
     stats: msg,
     fps,
     timestamp,
+    webTimestamp: web.timestamp_ns,
     workers: workers.map((w) => {
       const rates = workerRates(w, timestamp);
       return { ...w, rates, status: uplinkStatus(rates, fps) };
     }),
+    viewers: web.viewers.map((v) => ({ ...v, rates: viewerRates(v, web.timestamp_ns) })),
+    compression: web.compression && compressionRates(web.compression, web.timestamp_ns),
   };
   if (isShown()) {
     render();
   }
 });
 
-// Rates of a worker over the last `RATE_WINDOW` snapshots, measured on the collector's clock, so a
-// throttled browser tab can't distort them. `null` until there are two snapshots.
-function workerRates(worker, timestamp) {
-  let snapshots = history.get(worker.id);
-  // A reconnected worker starts its counters from zero.
-  if (!snapshots || snapshots[0].connected_since_ns !== worker.connected_since_ns) {
-    snapshots = [];
-    history.set(worker.id, snapshots);
+function forgetOthers(histories, keys) {
+  const keep = new Set(keys);
+  for (const key of histories.keys()) {
+    if (!keep.has(key)) {
+      histories.delete(key);
+    }
   }
-  snapshots.push({
+}
+
+// Adds `snapshot` (cumulative counters, its `timestamp` on the server's clock and when the counters
+// started, `connected_since_ns`) to the last `RATE_WINDOW` snapshots of `key`. Returns the oldest and
+// newest of them and the seconds in between, `null` until there are two. Measuring on the server's
+// clock keeps a throttled browser tab from distorting the rates.
+function counterWindow(histories, key, snapshot) {
+  let snapshots = histories.get(key);
+  // A reconnect starts the counters from zero.
+  if (!snapshots || snapshots[0].connected_since_ns !== snapshot.connected_since_ns) {
+    snapshots = [];
+    histories.set(key, snapshots);
+  }
+  snapshots.push(snapshot);
+  if (snapshots.length > RATE_WINDOW) {
+    snapshots.shift();
+  }
+  const first = snapshots[0];
+  const last = snapshots[snapshots.length - 1];
+  const seconds = (last.timestamp - first.timestamp) / 1e9;
+  if (seconds <= 0) {
+    return null;
+  }
+  const delta = (field) => last[field] - first[field];
+  return { delta, seconds };
+}
+
+function workerRates(worker, timestamp) {
+  const span = counterWindow(workerHistory, worker.id, {
     timestamp,
     connected_since_ns: worker.connected_since_ns,
     frames: worker.frames,
@@ -129,23 +163,58 @@ function workerRates(worker, timestamp) {
     recv_ns: worker.recv_ns,
     latency_ns: worker.latency_ns,
   });
-  if (snapshots.length > RATE_WINDOW) {
-    snapshots.shift();
-  }
-
-  const first = snapshots[0];
-  const last = snapshots[snapshots.length - 1];
-  const seconds = (last.timestamp - first.timestamp) / 1e9;
-  if (seconds <= 0) {
+  if (!span) {
     return null;
   }
-  const frames = last.frames - first.frames;
+  const { delta, seconds } = span;
+  const frames = delta("frames");
   return {
     fps: frames / seconds,
-    bitsPerSecond: ((last.frame_bytes - first.frame_bytes) * 8) / seconds,
-    busy: (last.recv_ns - first.recv_ns) / 1e9 / seconds,
-    latencyNs: frames > 0 ? (last.latency_ns - first.latency_ns) / frames : null,
-    recvNs: frames > 0 ? (last.recv_ns - first.recv_ns) / frames : null,
+    bitsPerSecond: (delta("frame_bytes") * 8) / seconds,
+    busy: delta("recv_ns") / 1e9 / seconds,
+    latencyNs: frames > 0 ? delta("latency_ns") / frames : null,
+    recvNs: frames > 0 ? delta("recv_ns") / frames : null,
+  };
+}
+
+function viewerRates(viewer, timestamp) {
+  const span = counterWindow(viewerHistory, viewer.id, {
+    timestamp,
+    connected_since_ns: viewer.connected_since_ns,
+    frames: viewer.frames,
+    frame_bytes: viewer.frame_bytes,
+    skipped_frames: viewer.skipped_frames,
+    json_bytes: viewer.json_bytes,
+  });
+  if (!span) {
+    return null;
+  }
+  const { delta, seconds } = span;
+  const frames = delta("frames");
+  const skipped = delta("skipped_frames");
+  return {
+    fps: frames / seconds,
+    bitsPerSecond: ((delta("frame_bytes") + delta("json_bytes")) * 8) / seconds,
+    jsonBitsPerSecond: (delta("json_bytes") * 8) / seconds,
+    skippedShare: frames + skipped > 0 ? skipped / (frames + skipped) : 0,
+  };
+}
+
+// The web sink compresses each frame once for all viewers.
+function compressionRates(compression, timestamp) {
+  const span = counterWindow(compressionHistory, "web", { timestamp, connected_since_ns: 0, ...compression });
+  if (!span) {
+    return null;
+  }
+  const { delta, seconds } = span;
+  const frames = delta("frames");
+  return {
+    fps: frames / seconds,
+    timeNs: frames > 0 ? delta("compress_ns") / frames : null,
+    ratio: delta("compressed_bytes") > 0 ? delta("raw_bytes") / delta("compressed_bytes") : null,
+    frameBytes: frames > 0 ? delta("compressed_bytes") / frames : null,
+    // Share of the time spent compressing: close to 100% means it can't keep up with the frame rate.
+    load: delta("compress_ns") / 1e9 / seconds,
   };
 }
 
@@ -162,9 +231,7 @@ function uplinkStatus(rates, targetFps) {
   return "ok";
 }
 
-// The clients of all workers, with their traffic per worker, loudest first - roughly: a client only
-// passes the one above it once it is clearly louder, so that clients sending at about the same
-// rate don't swap places every second.
+// The clients of all workers, with their traffic per worker, loudest first, see `stickyOrder`.
 function collectClients(workers) {
   const clients = new Map();
   const client = (ip) => {
@@ -185,37 +252,65 @@ function collectClients(workers) {
       c.perWorker.set(worker.id, (c.perWorker.get(worker.id) ?? 0) + bytesPerSecond);
     }
   }
-  const rank = new Map(clientOrder.map((ip, i) => [ip, i]));
-  // Start from the last order, new clients after the known ones, the loudest first.
-  const list = [...clients.values()].sort((a, b) => (rank.get(a.ip) ?? Infinity) - (rank.get(b.ip) ?? Infinity)
-    || b.bytesPerSecond - a.bytesPerSecond
-    || a.ip.localeCompare(b.ip, undefined, { numeric: true }));
-  const clearlyLouder = (a, b) => a.bytesPerSecond > b.bytesPerSecond * 1.25;
+  const list = stickyOrder([...clients.values()], (c) => c.ip, (c) => c.bytesPerSecond, clientOrder);
+  clientOrder = list.map((c) => c.ip);
+  return list;
+}
+
+// Sorts `items` loudest first - roughly: an item only passes the one above it once it is clearly
+// louder, so that items at about the same rate don't swap places every second. `previous` are the
+// keys in the order shown last time.
+function stickyOrder(items, keyOf, rateOf, previous) {
+  const rank = new Map(previous.map((key, i) => [key, i]));
+  // Start from the last order, new items after the known ones, the loudest first.
+  const list = items.sort((a, b) => (rank.get(keyOf(a)) ?? Infinity) - (rank.get(keyOf(b)) ?? Infinity)
+    || rateOf(b) - rateOf(a)
+    || keyOf(a).localeCompare(keyOf(b), undefined, { numeric: true }));
+  const clearlyLouder = (a, b) => rateOf(a) > rateOf(b) * 1.25;
   for (let i = 1; i < list.length; i++) {
     for (let j = i; j > 0 && clearlyLouder(list[j], list[j - 1]); j--) {
       [list[j - 1], list[j]] = [list[j], list[j - 1]];
     }
   }
-  clientOrder = list.map((c) => c.ip);
   return list;
 }
 
+// Keeps the first `limit` items and merges the rest into one item with `merge(rest)`. The item
+// `pinned` picks (the viewer's own one) is kept in any case.
+function fold(list, limit, merge, pinned) {
+  if (list.length <= limit) {
+    return list;
+  }
+  const shown = list.slice(0, limit - 1);
+  const rest = list.slice(limit - 1);
+  const own = rest.findIndex(pinned);
+  if (own >= 0 && shown.length > 0) {
+    rest.push(shown.pop());
+    shown.push(...rest.splice(own, 1));
+  }
+  return [...shown, merge(rest)];
+}
+
 // =====================================================================
-// Layout: clients | workers | collector
+// Layout: clients | workers | collector | viewers
 // =====================================================================
 
 function buildModel(width, height) {
   const W = Math.max(MIN_WIDTH, width);
   const H = Math.max(MIN_HEIGHT, height);
   const availH = H - TOP - PAD;
-  const clientW = clamp(W * 0.2, 190, 240);
-  const workerW = clamp(W * 0.25, 200, 290);
-  const collectorW = clamp(W * 0.18, 180, 240);
+  const clientW = clamp(W * 0.17, 190, 240);
+  const workerW = clamp(W * 0.21, 200, 290);
+  const collectorW = clamp(W * 0.18, 220, 260);
+  const viewerW = clamp(W * 0.14, 160, 210);
+  // Equal gaps between the four columns.
+  const gap = (W - 2 * PAD - clientW - workerW - collectorW - viewerW) / 3;
   const clientX = PAD;
-  const collectorX = W - PAD - collectorW;
-  const workerX = (clientX + clientW + collectorX) / 2 - workerW / 2;
+  const workerX = clientX + clientW + gap;
+  const collectorX = workerX + workerW + gap;
+  const viewerX = collectorX + collectorW + gap;
 
-  const model = { nodes: [], edges: [], width: W, height: H, columns: { clientX, clientW, workerX, workerW, collectorX, collectorW } };
+  const model = { nodes: [], edges: [], width: W, height: H, columns: { clientX, workerX, collectorX, viewerX } };
   // Stacks `count` boxes of height `h` vertically centered, returns their tops.
   const stack = (count, h, gap) => {
     const total = count * h + Math.max(0, count - 1) * gap;
@@ -233,14 +328,10 @@ function buildModel(width, height) {
     model.nodes.push({ key: `w:${workers[i].id}`, kind: "worker", data: workers[i], compact, x: workerX, y, w: workerW, h: workerH });
   });
 
-  // Clients: as many as fit, the rest share one node.
+  // Clients and viewers: as many as fit, the rest share one node.
+  const fit = (h, gap) => Math.max(1, Math.floor((availH + gap) / (h + gap)));
   const clients = collectClients(workers);
-  const fit = Math.max(1, Math.floor((availH + CLIENT_GAP) / (CLIENT_H + CLIENT_GAP)));
-  const limit = Math.min(MAX_CLIENTS, fit);
-  let shown = clients;
-  if (clients.length > limit) {
-    shown = clients.slice(0, limit - 1);
-    const rest = clients.slice(limit - 1);
+  const shown = fold(clients, Math.min(MAX_CLIENTS, fit(CLIENT_H, CLIENT_GAP)), (rest) => {
     const others = { ip: null, count: rest.length, bytesPerSecond: 0, connections: 0, perWorker: new Map() };
     for (const c of rest) {
       others.bytesPerSecond += c.bytesPerSecond;
@@ -249,8 +340,8 @@ function buildModel(width, height) {
         others.perWorker.set(id, (others.perWorker.get(id) ?? 0) + bytesPerSecond);
       }
     }
-    shown.push(others);
-  }
+    return others;
+  }, (c) => c.ip === yourIp);
   stack(shown.length, CLIENT_H, CLIENT_GAP).forEach((y, i) => {
     const c = shown[i];
     const key = c.ip === null ? "c:*" : `c:${c.ip}`;
@@ -261,7 +352,8 @@ function buildModel(width, height) {
   });
 
   const [collectorY] = stack(1, COLLECTOR_H, 0);
-  model.nodes.push({ key: "collector", kind: "collector", data: { workers }, x: collectorX, y: collectorY, w: collectorW, h: COLLECTOR_H });
+  const collector = { workers, viewers: latest.viewers, compression: latest.compression };
+  model.nodes.push({ key: "collector", kind: "collector", data: collector, x: collectorX, y: collectorY, w: collectorW, h: COLLECTOR_H });
   for (const worker of workers) {
     model.edges.push({
       key: `w:${worker.id}>collector`,
@@ -272,6 +364,21 @@ function buildModel(width, height) {
       worker,
     });
   }
+
+  const rateOf = (v) => v.rates?.bitsPerSecond ?? 0;
+  const viewers = stickyOrder([...latest.viewers], (v) => v.id, rateOf, viewerOrder);
+  viewerOrder = viewers.map((v) => v.id);
+  const shownViewers = fold(viewers, Math.min(MAX_VIEWERS, fit(VIEWER_H, VIEWER_GAP)), (rest) => ({
+    id: null,
+    count: rest.length,
+    rates: { bitsPerSecond: rest.reduce((sum, v) => sum + rateOf(v), 0) },
+  }), (v) => v.id === viewerId);
+  stack(shownViewers.length, VIEWER_H, VIEWER_GAP).forEach((y, i) => {
+    const viewer = shownViewers[i];
+    const key = viewer.id === null ? "v:*" : `v:${viewer.id}`;
+    model.nodes.push({ key, kind: "viewer", data: viewer, x: viewerX, y, w: viewerW, h: VIEWER_H });
+    model.edges.push({ key: `collector>${key}`, kind: "viewer", from: "collector", to: key, bitsPerSecond: rateOf(viewer) });
+  });
   return model;
 }
 
@@ -317,6 +424,7 @@ function renderKpis() {
     [String((stats.ips_v4 ?? 0) + (stats.ips_v6 ?? 0)), "client IPs"],
     [fmtBits(stats.bytes_per_s * 8), "from clients"],
     [measured.length ? fmtBits(measured.reduce((sum, w) => sum + w.rates.bitsPerSecond, 0)) : "–", "to the collector"],
+    [fmtBits(viewersBitsPerSecond(latest.viewers)), "to viewers"],
     [fmtDuration(max(measured.map((w) => w.rates.latencyNs).filter((v) => v !== null))), "highest frame latency"],
     [percent(max(measured.map((w) => w.rates.busy))), "busiest uplink"],
   ];
@@ -324,7 +432,12 @@ function renderKpis() {
 }
 
 function renderColumnTitles({ columns }) {
-  const titles = [["clients", "Clients", columns.clientX], ["workers", "Workers", columns.workerX], ["collector", "Collector", columns.collectorX]];
+  const titles = [
+    ["clients", "Clients", columns.clientX],
+    ["workers", "Workers", columns.workerX],
+    ["collector", "Collector", columns.collectorX],
+    ["viewers", "Viewers", columns.viewerX],
+  ];
   for (const [key, text, x] of titles) {
     if (!columnTitles[key]) {
       columnTitles[key] = el("div", "net-col-title", text);
@@ -408,9 +521,24 @@ function fillNode(node, spec) {
         metric("receive", fmtDuration(rates?.recvNs)),
       ]),
     );
+  } else if (spec.kind === "viewer") {
+    const isSelf = data.id === viewerId;
+    const rate = fmtBits(data.rates?.bitsPerSecond ?? 0);
+    nodeEl.classList.toggle("self", isSelf);
+    nodeEl.classList.toggle("others", data.id === null);
+    nodeEl.setAttribute("aria-label", `${viewerName(data)}: ${rate}`);
+    const dot = el("span", "dot");
+    dot.style.background = trafficColor(data.rates?.bitsPerSecond ?? 0);
+    // The column title already says that these are viewers, so the row only needs to tell them apart.
+    let label = el("span", "name", isSelf ? "You" : `${data.count} more`);
+    if (data.id !== null && !isSelf) {
+      label = el("span", "name id", data.id.slice(0, 4));
+    }
+    nodeEl.replaceChildren(dot, label, el("span", "rate", rate));
   } else {
-    const { workers } = data;
+    const { workers, viewers, compression } = data;
     const total = workers.reduce((sum, w) => sum + (w.rates?.bitsPerSecond ?? 0), 0);
+    const compressing = compression?.fps > 0;
     nodeEl.setAttribute("aria-label", "Collector");
     nodeEl.replaceChildren(
       el("div", "head", [el("span", "host", "Collector")]),
@@ -418,9 +546,28 @@ function fillNode(node, spec) {
         el("span", "big", fmtBits(total)),
         el("span", "dim", `from ${workers.length} ${workers.length === 1 ? "worker" : "workers"}`),
       ]),
+      el("div", "headline", [
+        el("span", "big", fmtBits(viewersBitsPerSecond(viewers))),
+        el("span", "dim", `to ${viewers.length} ${viewers.length === 1 ? "viewer" : "viewers"}`),
+      ]),
       el("div", "dim", resolution ? `${resolution.width}×${resolution.height} canvas at ${latest.fps} fps` : ""),
+      el("dl", "metrics", [
+        metric("compress", compressing ? fmtDuration(compression.timeNs) : "idle"),
+        metric("ratio", compressing && compression.ratio ? `${fmtRatio(compression.ratio)}×` : "–"),
+      ]),
     );
   }
+}
+
+function viewerName(viewer) {
+  if (viewer.id === null) {
+    return `${viewer.count} more viewers`;
+  }
+  return viewer.id === viewerId ? "You" : `Viewer ${viewer.id.slice(0, 4)}`;
+}
+
+function viewersBitsPerSecond(viewers) {
+  return viewers.reduce((sum, v) => sum + (v.rates?.bitsPerSecond ?? 0), 0);
 }
 
 function metric(label, value) {
@@ -496,23 +643,23 @@ function createEdge(spec) {
   return edge;
 }
 
-// Where the edges attach: each node spreads its edges over its height, in the order of the nodes
-// at their other ends, so that they don't cross right at the node.
+// Where the edges attach: each side of a node spreads its edges over the node's height, in the order
+// of the nodes at their other ends, so that they don't cross right at the node.
 function updateGeometry() {
   const ports = new Map();
-  const attach = (nodeKey, edge, otherKey) => {
-    if (!ports.has(nodeKey)) {
-      ports.set(nodeKey, []);
+  const attach = (nodeKey, side, edge, otherKey) => {
+    const port = `${nodeKey}|${side}`;
+    if (!ports.has(port)) {
+      ports.set(port, { node: nodes.get(nodeKey), list: [] });
     }
-    ports.get(nodeKey).push({ edge, other: nodes.get(otherKey) });
+    ports.get(port).list.push({ edge, other: nodes.get(otherKey) });
   };
   for (const edge of edges.values()) {
-    attach(edge.from, edge, edge.to);
-    attach(edge.to, edge, edge.from);
+    attach(edge.from, "out", edge, edge.to);
+    attach(edge.to, "in", edge, edge.from);
   }
   const portY = new Map();
-  for (const [nodeKey, list] of ports) {
-    const node = nodes.get(nodeKey);
+  for (const { node, list } of ports.values()) {
     if (!node) {
       continue;
     }
@@ -520,7 +667,7 @@ function updateGeometry() {
     // Keep the ports off the rounded corners.
     const inset = Math.min(12, node.h / 4);
     list.forEach(({ edge }, i) => {
-      portY.set(`${nodeKey}|${edge.key}`, node.y + inset + ((node.h - 2 * inset) * (i + 1)) / (list.length + 1));
+      portY.set(`${node.key}|${edge.key}`, node.y + inset + ((node.h - 2 * inset) * (i + 1)) / (list.length + 1));
     });
   }
 
@@ -675,6 +822,25 @@ function fillTooltip() {
     rows.push([rates ? percent(rates.busy) : "–", "of the time spent receiving them"]);
     rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", `of ${latest.fps} fps`]);
     rows.push([STATUS[edge.worker.status].label, "uplink"]);
+  } else if (edge?.kind === "viewer") {
+    const viewer = nodes.get(edge.to)?.data;
+    title = `Collector to ${viewer ? viewerName(viewer) : "viewer"}`;
+    rows.push([fmtBits(edge.bitsPerSecond), "web UI traffic"]);
+  } else if (node?.kind === "viewer") {
+    const v = node.data;
+    const { rates } = v;
+    title = viewerName(v);
+    rows.push([fmtBits(rates?.bitsPerSecond ?? 0), "web UI traffic"]);
+    if (v.id !== null) {
+      const encoderFps = latest.compression?.fps ?? 0;
+      rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", rates?.fps > 0 ? `of ${encoderFps.toFixed(1)} fps of the canvas` : "no canvas, e.g. on this tab"]);
+      if (rates?.skippedShare > 0) {
+        rows.push([percent(rates.skippedShare), "of the frames skipped, the connection can't keep up"]);
+      }
+      rows.push([fmtBits(rates?.jsonBitsPerSecond ?? 0), "of it statistics and chat"]);
+      rows.push([fmtUptime((latest.webTimestamp - v.connected_since_ns) / 1e9), "connected"]);
+      note = "Viewers are shown without their IP addresses.";
+    }
   } else if (node?.kind === "client") {
     const c = node.data;
     title = c.ip ?? `${c.count} more clients`;
@@ -698,12 +864,21 @@ function fillTooltip() {
     rows.push([fmtUptime((latest.timestamp - w.connected_since_ns) / 1e9), "connected"]);
     note = "The latency compares the worker's clock with the collector's, so it is only right if both are in sync, e.g. via NTP.";
   } else if (node?.kind === "collector") {
-    const { workers } = node.data;
+    const { workers, viewers, compression } = node.data;
     title = "Collector";
     rows.push([fmtBits(workers.reduce((sum, w) => sum + (w.rates?.bitsPerSecond ?? 0), 0)), "framebuffers received"]);
     rows.push([String(workers.length), workers.length === 1 ? "worker" : "workers"]);
     if (resolution) {
       rows.push([`${resolution.width}×${resolution.height}`, `canvas at ${latest.fps} fps`]);
+    }
+    rows.push([fmtBits(viewersBitsPerSecond(viewers)), `to ${viewers.length} ${viewers.length === 1 ? "viewer" : "viewers"}`]);
+    if (compression?.fps > 0) {
+      rows.push([`${compression.fps.toFixed(1)} fps`, "compressed, once for all viewers"]);
+      rows.push([fmtDuration(compression.timeNs), "per frame"]);
+      rows.push([`${fmtRatio(compression.ratio)}×`, `smaller, ${fmtBytes(compression.frameBytes)} per frame`]);
+      rows.push([percent(compression.load), "of the time spent compressing"]);
+    } else {
+      note = "Nobody watches the canvas, so no frames are compressed.";
     }
   } else {
     tooltip.hidden = true;
@@ -739,7 +914,7 @@ function renderLegend() {
   const ramp = el("span", "ramp");
   ramp.style.background = `linear-gradient(to right, ${TRAFFIC_RAMP.join(", ")})`;
   legendEl.replaceChildren(
-    el("div", "group", [el("span", "name", "Client traffic"), el("span", null, "1 Mbit/s"), ramp, el("span", null, "10 Gbit/s")]),
+    el("div", "group", [el("span", "name", "Traffic"), el("span", null, "1 Mbit/s"), ramp, el("span", null, "10 Gbit/s")]),
     el("div", "group", [
       el("span", "name", "Worker uplink"),
       ...["ok", "busy", "saturated"].map((status) => el("span", "status", [statusMark(status), el("span", null, STATUS[status].label)])),
@@ -842,6 +1017,14 @@ function fmtBits(bitsPerSecond) {
   }
   const digits = i === 0 || value >= 100 ? 0 : 1;
   return `${value.toFixed(digits)} ${prefixes[i]}bit/s`;
+}
+
+function fmtBytes(bytes) {
+  return fmtBits(bytes).replace("bit/s", "B");
+}
+
+function fmtRatio(ratio) {
+  return ratio >= 10 ? Math.round(ratio).toString() : ratio.toFixed(1);
 }
 
 function fmtDuration(ns) {

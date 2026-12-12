@@ -3,7 +3,7 @@
 
 import { on, onConnectionChange } from "./connection.js";
 import { activeTab, onTabChange } from "./tabs.js";
-import { copyText, loadSetting, saveSetting, wsUrl } from "./util.js";
+import { copyText, loadSetting, saveSetting, viewerId, wsUrl } from "./util.js";
 
 // =====================================================================
 // Live canvas stream (real)
@@ -122,7 +122,7 @@ function startFrameWorker() {
     }, 1000);
   };
 
-  worker.postMessage({ type: "start", url: wsUrl("/ws/frames"), paused: framesPaused() });
+  worker.postMessage({ type: "start", url: wsUrl(`/ws/frames?viewer=${viewerId}`), paused: framesPaused() });
   return worker;
 }
 

@@ -1,5 +1,10 @@
 // Small helpers used by several modules.
 
+// Identifies this page to the server, which counts the traffic of both of its websockets as one
+// viewer on the network map. `crypto.randomUUID` would need a secure context, but the UI is often
+// served over plain http.
+export const viewerId = Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+
 // The URL of the websocket at `path` on the server this page was loaded from.
 export function wsUrl(path) {
   return `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${path}`;
