@@ -176,7 +176,8 @@ html, body {
 }
 .net-node.worker { padding: 10px 12px; border-radius: 10px; }
 .net-node.worker.compact { gap: 2px; padding: 7px 12px; }
-.net-node.worker.compact .metrics { display: none; }
+.net-node.worker.compact .metrics,
+.net-node.worker.compact .band { display: none; }
 .net-node.collector { justify-content: center; padding: 14px 16px; border-radius: 14px; border-color: #3a3a3a; }
 .net-node .head { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; }
 .net-node .host {
@@ -220,6 +221,7 @@ html, body {
 .net-node[data-load="warning"] { border-color: #fbb315; }
 .net-node[data-load="critical"] { border-color: #dc3c3d; }
 .status-mark.unknown { --status-color: #666; border-radius: 50%; }
+.status-mark.none { --status-color: #666; align-self: center; height: 3px; border-radius: 2px; }
 
 .net-edge path { fill: none; pointer-events: none; }
 .net-edge .base { stroke-linecap: round; opacity: .4; transition: opacity .15s; }

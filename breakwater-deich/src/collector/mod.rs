@@ -29,8 +29,8 @@ use std::{
 use breakwater::{
     sinks::start_sinks,
     statistics::{
-        ClusterInformation, STATS_REPORT_INTERVAL, StatisticsEvent, StatisticsInformationEvent,
-        StatisticsSaveMode, WorkerInformation,
+        ClusterInformation, RowBand, STATS_REPORT_INTERVAL, StatisticsEvent,
+        StatisticsInformationEvent, StatisticsSaveMode, WorkerInformation,
     },
 };
 use breakwater_parser::{SimpleFrameBuffer, TimeTrackingPixel, get_current_ns_since_unix_epoch};
@@ -54,7 +54,8 @@ use crate::{
     collector::stats::CollectorStatistics,
     metrics::{self, CollectorMetrics, METRICS_LOG_INTERVAL, StatisticsMetrics},
     protocol::{
-        self, ACCEPT_ERROR_BACKOFF, BandMap, Connection, WorkerConfig, WorkerData, frame_period,
+        self, ACCEPT_ERROR_BACKOFF, BandMap, Connection, Rows, WorkerConfig, WorkerData,
+        frame_period,
     },
 };
 
@@ -89,6 +90,16 @@ impl Membership {
         if members.remove(&worker_id).is_some() {
             self.publish(&members);
         }
+    }
+
+    /// The current band map and every worker's merge weight, taken together so that they match.
+    fn snapshot(&self) -> (BandMap, HashMap<Uuid, u32>) {
+        let members = self.members.lock().expect("membership lock poisoned");
+        let weights = members
+            .iter()
+            .map(|(&worker_id, member)| (worker_id, member.merge_weight))
+            .collect();
+        (self.band_map_tx.borrow().clone(), weights)
     }
 
     /// Publishes the band map for `members`, if it changed. Called with the members locked, so
@@ -142,12 +153,16 @@ impl WorkerLink {
     fn information(
         &self,
         worker_id: Uuid,
+        merge_weight: u32,
+        band: Option<Rows>,
         statistics: Option<&StatisticsInformationEvent>,
     ) -> WorkerInformation {
         WorkerInformation {
             id: worker_id.to_string(),
             address: self.peer,
             connected_since_ns: self.connected_since_ns,
+            merge_weight,
+            band: band.map(RowBand::from),
             frames: self.frames,
             frame_bytes: self.frame_bytes,
             recv_ns: self.recv_ns,
@@ -247,7 +262,7 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     let accept_task = tokio::spawn(accept_workers(
         listener,
         inbox.clone(),
-        membership,
+        membership.clone(),
         links.clone(),
         statistics.clone(),
         metrics.clone(),
@@ -262,6 +277,7 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     ));
     let publish_task = tokio::spawn(publish_statistics(
         statistics.clone(),
+        membership,
         links,
         render_counters,
         config.fps,
@@ -622,6 +638,7 @@ async fn log_metrics(metrics: Arc<CollectorMetrics>, inbox: Arc<BandInbox<Uuid>>
 ///   the "big numbers" survive a collector restart.
 async fn publish_statistics(
     statistics: SharedStatistics,
+    membership: Arc<Membership>,
     links: Links,
     render_counters: Arc<RenderCounters>,
     fps: u32,
@@ -642,7 +659,8 @@ async fn publish_statistics(
     loop {
         tokio::select! {
             _ = report.tick() => {
-                // Copy the links out first, so that we never hold both locks at once.
+                // Copy the band map and the links out first, so that we never hold two locks at once.
+                let (band_map, weights) = membership.snapshot();
                 let links: Vec<(Uuid, WorkerLink)> = links
                     .lock()
                     .expect("links lock poisoned")
@@ -658,10 +676,16 @@ async fn publish_statistics(
                     fps,
                     workers: links
                         .iter()
-                        .map(|(worker_id, link)| {
-                            link.information(*worker_id, statistics.latest(*worker_id))
+                        .map(|&(worker_id, link)| {
+                            link.information(
+                                worker_id,
+                                weights.get(&worker_id).copied().unwrap_or_default(),
+                                band_map.rows_of(worker_id),
+                                statistics.latest(worker_id),
+                            )
                         })
                         .collect(),
+                    collector_band: band_map.collector_rows().next().map(RowBand::from),
                     renders: render_counters.renders.load(Relaxed),
                     render_ns: render_counters.render_ns.load(Relaxed),
                 });
@@ -709,8 +733,11 @@ mod tests {
         link.record_frame(Duration::from_millis(5), Duration::from_millis(7), 64);
         link.record_frame(Duration::from_millis(3), Duration::from_millis(9), 64);
 
-        let first = link.information(w1, statistics.latest(w1));
+        let band = Rows { first: 2, count: 3 };
+        let first = link.information(w1, 4, Some(band), statistics.latest(w1));
         assert_eq!(first.id, w1.to_string());
+        assert_eq!(first.merge_weight, 4);
+        assert!(matches!(first.band, Some(RowBand { first: 2, count: 3 })));
         assert_eq!(first.frames, 2);
         assert_eq!(first.frame_bytes, 128);
         assert_eq!(first.recv_ns, 8_000_000);
@@ -719,12 +746,13 @@ mod tests {
         assert_eq!(first.connections_for_ip, HashMap::from([(v4, 1)]));
         assert_eq!(first.bytes_per_s_for_ip, HashMap::from([(v4, 100)]));
 
-        let second = link.information(w2, statistics.latest(w2));
+        let second = link.information(w2, 0, None, statistics.latest(w2));
+        assert!(second.band.is_none());
         assert_eq!(second.connections_for_ip, HashMap::from([(v6, 1)]));
         assert_eq!(second.bytes_per_s_for_ip, HashMap::from([(v6, 200)]));
 
         // A worker that hasn't sent statistics yet has no clients.
-        let fresh = link.information(Uuid::from_u128(3), None);
+        let fresh = link.information(Uuid::from_u128(3), 1, None, None);
         assert_eq!(fresh.connections, 0);
         assert!(fresh.connections_for_ip.is_empty());
     }

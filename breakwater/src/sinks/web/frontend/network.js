@@ -1,6 +1,6 @@
 // The network map: the Pixelflut clients, the workers they send their pixels to, the collector that
-// merges the workers' canvases, and the viewers watching it in the web UI, plus the traffic between
-// them. Only shown for a distributed setup (breakwater-deich), see `tabs.js`.
+// gathers the bands the workers merge, and the viewers watching it in the web UI, plus the traffic
+// between them. Only shown for a distributed setup (breakwater-deich), see `tabs.js`.
 //
 // For the workers, the viewers and the web sink's compression the server sends cumulative counters
 // together with its clock, so we compute the rates here, over the last few snapshots. The clients'
@@ -17,11 +17,11 @@ const RATE_WINDOW = 4;
 // At most this many clients (viewers) get a node of their own, the others share one.
 const MAX_CLIENTS = 20;
 const MAX_VIEWERS = 20;
-// How busy a worker is: the share of the time the collector spends receiving its frames. Close to
-// 100%, its frames can't arrive at the full rate any more, whether the network, the worker or the
+// How busy a worker is: the share of the time the collector spends receiving its bands. Close to
+// 100%, its bands can't arrive at the full rate any more, whether the network, the worker or the
 // collector is the bottleneck.
 const LOAD = { warning: 0.6, critical: 0.85 };
-// Whether a worker's frames arrive in time: less than this share of the frames arriving, or a
+// Whether a worker's bands arrive in time: less than this share of the frame rate arriving, or a
 // latency of this many frame periods, is a warning (critical).
 const DELIVERY = { warning: { fps: 0.95, periods: 1 }, critical: { fps: 0.5, periods: 2 } };
 
@@ -33,7 +33,7 @@ const PAD = 20;
 const TOP = 40; // room for the column titles
 const CLIENT_H = 32;
 const CLIENT_GAP = 6;
-const WORKER_H = 150;
+const WORKER_H = 168;
 const WORKER_H_COMPACT = 58;
 const WORKER_GAP = 16;
 const COLLECTOR_H = 184;
@@ -50,7 +50,7 @@ const IDLE_COLOR = "#3a3a3a";
 // Health is a state, so it gets the status colours - always together with a shape (see
 // `.status-mark`) and a label, never on their own.
 const STATUSES = ["ok", "warning", "critical"];
-const STATUS_COLOR = { ok: "#0aac23", warning: "#fbb315", critical: "#dc3c3d", unknown: "#666666" };
+const STATUS_COLOR = { ok: "#0aac23", warning: "#fbb315", critical: "#dc3c3d", unknown: "#666666", none: IDLE_COLOR };
 const LOAD_LABEL = {
   ok: `under ${percent(LOAD.warning)} busy`,
   warning: `${percent(LOAD.warning)} to ${percent(LOAD.critical)} busy`,
@@ -58,10 +58,12 @@ const LOAD_LABEL = {
   unknown: "measuring",
 };
 const DELIVERY_LABEL = {
-  ok: "all frames in time",
-  warning: "some frames missing or late",
-  critical: "most frames missing or very late",
+  ok: "all bands in time",
+  warning: "some bands missing or late",
+  critical: "most bands missing or very late",
   unknown: "measuring",
+  // A worker that merges no rows sends the collector no band, only its statistics.
+  none: "merges no rows, sends no band",
 };
 
 const view = document.getElementById("network-view");
@@ -110,7 +112,7 @@ on("stats", (msg) => {
   if (!msg.cluster) {
     return;
   }
-  const { timestamp_ns: timestamp, fps, workers } = msg.cluster;
+  const { timestamp_ns: timestamp, fps, workers, collector_band: collectorBand } = msg.cluster;
   forgetOthers(workerHistory, workers.map((w) => w.id));
   // Only sent while the web sink runs, see `web_stats.rs`.
   const web = msg.web ?? { timestamp_ns: 0, viewers: [], compression: null };
@@ -119,10 +121,15 @@ on("stats", (msg) => {
     stats: msg,
     fps,
     timestamp,
+    collectorBand,
     webTimestamp: web.timestamp_ns,
     workers: workers.map((w) => {
       const rates = workerRates(w, timestamp);
-      return { ...w, rates, load: loadStatus(rates), delivery: deliveryStatus(rates, fps) };
+      // A worker sends the collector its merged band, or its pixels of the rows the collector
+      // merges itself when no worker has a merge weight.
+      const sendsBands = w.band !== null || collectorBand !== null;
+      const delivery = sendsBands ? deliveryStatus(rates, fps) : "none";
+      return { ...w, rates, sendsBands, load: loadStatus(rates), delivery };
     }),
     viewers: web.viewers.map((v) => ({ ...v, rates: viewerRates(v, web.timestamp_ns) })),
     compression: web.compression && compressionRates(web.compression, web.timestamp_ns),
@@ -213,7 +220,7 @@ function viewerRates(viewer, timestamp) {
   };
 }
 
-// The collector merges the new framebuffers and draws its canvas up to `fps` times a second.
+// The collector merges the new bands and draws its canvas up to `fps` times a second.
 function renderRates({ renders, render_ns: renderNs }, timestamp) {
   const span = counterWindow(renderHistory, "render", { timestamp, connected_since_ns: 0, renders, render_ns: renderNs });
   if (!span) {
@@ -257,8 +264,8 @@ function loadStatus(rates) {
   return rates.busy >= LOAD.warning ? "warning" : "ok";
 }
 
-// A frame that misses its turn isn't lost: the next one contains its pixels, as every frame is a
-// full snapshot. Missing or late frames delay the pixels on the canvas.
+// A band that misses its turn isn't lost: the next one contains its pixels, as every band is a full
+// snapshot of its rows. Missing or late bands delay the pixels on the canvas.
 function deliveryStatus(rates, targetFps) {
   if (!rates) {
     return "unknown";
@@ -478,7 +485,7 @@ function renderKpis() {
     [fmtBits(stats.bytes_per_s * 8), "from clients"],
     [measured.length ? fmtBits(measured.reduce((sum, w) => sum + w.rates.bitsPerSecond, 0)) : "–", "to the collector"],
     [fmtBits(viewersBitsPerSecond(latest.viewers)), "to viewers"],
-    [fmtDuration(max(measured.map((w) => w.rates.latencyNs).filter((v) => v !== null))), "highest frame latency"],
+    [fmtDuration(max(measured.map((w) => w.rates.latencyNs).filter((v) => v !== null))), "highest band latency"],
     [percent(max(measured.map((w) => w.rates.busy))), "busiest worker"],
   ];
   kpisEl.replaceChildren(...items.map(([value, label]) => el("div", "net-kpi", [el("span", "v", value), el("span", "l", label)])));
@@ -568,10 +575,11 @@ function fillNode(node, spec) {
         el("span", "big", fmtBits(data.bytes_per_s * 8)),
         el("span", "dim", `from ${clientCount} ${clientCount === 1 ? "client" : "clients"}`),
       ]),
+      el("div", "dim band", bandSummary(data.band)),
       el("dl", "metrics", [
         metric("connections", String(data.connections)),
         metric("up", fmtUptime((latest.timestamp - data.connected_since_ns) / 1e9)),
-        metric("frames", rates ? `${Math.round(rates.fps)}/${latest.fps} fps` : "–"),
+        metric("bands", rates && data.sendsBands ? `${Math.round(rates.fps)}/${latest.fps} fps` : "–"),
         metric("busy", rates ? percent(rates.busy) : "–"),
         metric("latency", fmtDuration(rates?.latencyNs)),
         metric("receive", fmtDuration(rates?.recvNs)),
@@ -619,6 +627,19 @@ function fillNode(node, spec) {
       ]),
     );
   }
+}
+
+// Which rows a worker merges, e.g. "merges rows 0–359 · 33%".
+function bandSummary(band) {
+  if (!band) {
+    return "merges no rows";
+  }
+  const share = resolution ? ` · ${percent(band.count / resolution.height)}` : "";
+  return `merges ${rowsText(band)}${share}`;
+}
+
+function rowsText({ first, count }) {
+  return `rows ${first}–${first + count - 1}`;
 }
 
 function viewerName(viewer) {
@@ -883,8 +904,14 @@ function fillTooltip() {
     const period = 1e9 / latest.fps;
     title = `${hostOf(edge.worker.address)} to the collector`;
     rows.push([DELIVERY_LABEL[delivery], ""]);
-    rows.push([rates ? fmtBits(rates.bitsPerSecond) : "–", "framebuffers"]);
-    rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", `of ${latest.fps} fps arriving`]);
+    if (edge.worker.band) {
+      rows.push([rates ? fmtBits(rates.bitsPerSecond) : "–", `its merged band, ${rowsText(edge.worker.band)}`]);
+    } else if (latest.collectorBand) {
+      rows.push([rates ? fmtBits(rates.bitsPerSecond) : "–", "its pixels of the rows the collector merges"]);
+    }
+    if (edge.worker.sendsBands) {
+      rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", `of ${latest.fps} fps arriving`]);
+    }
     if (rates?.latencyNs != null) {
       rows.push([fmtDuration(rates.latencyNs), `average latency, ${(rates.latencyNs / period).toFixed(2)} frame periods`]);
     }
@@ -925,17 +952,23 @@ function fillTooltip() {
     title = `Worker ${hostOf(w.address)}`;
     rows.push([w.id, "id"]);
     rows.push([fmtBits(w.bytes_per_s * 8), `from ${w.connections} ${w.connections === 1 ? "connection" : "connections"}`]);
-    rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", `of ${latest.fps} fps arriving`]);
+    rows.push([w.band ? rowsText(w.band) : "no rows", `merged by it, merge weight ${w.merge_weight}`]);
+    if (w.sendsBands) {
+      rows.push([rates ? `${rates.fps.toFixed(1)} fps` : "–", `of ${latest.fps} fps arriving`]);
+    }
     rows.push([rates ? fmtBits(rates.bitsPerSecond) : "–", "to the collector"]);
-    rows.push([rates ? percent(rates.busy) : "–", "busy: the share of the time the collector spends receiving its frames"]);
-    rows.push([fmtDuration(rates?.recvNs), "receive time per frame"]);
-    rows.push([fmtDuration(rates?.latencyNs), "average frame latency"]);
+    rows.push([rates ? percent(rates.busy) : "–", "busy: the share of the time the collector spends receiving its bands"]);
+    rows.push([fmtDuration(rates?.recvNs), "receive time per band"]);
+    rows.push([fmtDuration(rates?.latencyNs), "average band latency"]);
     rows.push([fmtUptime((latest.timestamp - w.connected_since_ns) / 1e9), "connected"]);
   } else if (node?.kind === "collector") {
     const { workers, viewers, compression, render } = node.data;
     title = "Collector";
-    rows.push([fmtBits(workers.reduce((sum, w) => sum + (w.rates?.bitsPerSecond ?? 0), 0)), "framebuffers received"]);
+    rows.push([fmtBits(workers.reduce((sum, w) => sum + (w.rates?.bitsPerSecond ?? 0), 0)), "bands received"]);
     rows.push([String(workers.length), workers.length === 1 ? "worker" : "workers"]);
+    if (latest.collectorBand) {
+      rows.push([rowsText(latest.collectorBand), "merged by the collector itself, as no worker has a merge weight"]);
+    }
     if (resolution) {
       rows.push([`${resolution.width}×${resolution.height}`, `canvas at ${latest.fps} fps`]);
     }
@@ -989,15 +1022,15 @@ function renderLegend() {
   legendEl.replaceChildren(
     el("div", "group", [el("span", "name", "Traffic"), el("span", null, "1 Mbit/s"), ramp, el("span", null, "10 Gbit/s")]),
     statusLegend("Worker", LOAD_LABEL),
-    statusLegend("Frames to the collector", DELIVERY_LABEL),
+    statusLegend("Bands to the collector", DELIVERY_LABEL, ["none"]),
   );
 }
 renderLegend();
 
-function statusLegend(name, labels) {
+function statusLegend(name, labels, extraStatuses = []) {
   return el("div", "group", [
     el("span", "name", name),
-    ...STATUSES.map((status) => el("span", "status", [statusMark(status, labels[status]), el("span", null, labels[status])])),
+    ...[...STATUSES, ...extraStatuses].map((status) => el("span", "status", [statusMark(status, labels[status]), el("span", null, labels[status])])),
   ]);
 }
 

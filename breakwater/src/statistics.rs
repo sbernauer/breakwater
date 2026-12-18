@@ -98,10 +98,13 @@ pub struct ClusterInformation {
     /// The collector's clock (ns since the UNIX epoch) when it took this snapshot. The web UI
     /// computes rates from the cumulative worker counters over the time between two snapshots.
     pub timestamp_ns: u64,
-    /// The frame rate the workers send their framebuffers at, and the collector renders at.
+    /// The frame rate the workers send their bands at, and the collector renders at.
     pub fps: u32,
     pub workers: Vec<WorkerInformation>,
-    /// How often the collector merged new framebuffers into its canvas and drew it.
+    /// The rows the collector merges itself, because no worker has a merge weight. `None` while the
+    /// workers merge every row.
+    pub collector_band: Option<RowBand>,
+    /// How often the collector merged new bands into its canvas and drew it.
     pub renders: u64,
     /// Total time spent on these renders. Its increase over the elapsed time is how busy rendering
     /// keeps the collector: close to 100%, it renders less often than `fps`.
@@ -118,15 +121,22 @@ pub struct WorkerInformation {
     /// which also resets the cumulative counters below.
     pub connected_since_ns: u64,
 
-    /// Number of framebuffers received from this worker.
+    /// The worker's share of the rows to merge, relative to the other workers' weights.
+    pub merge_weight: u32,
+    /// The rows the worker merges from every worker's framebuffer and sends to the collector. `None`
+    /// if it merges none.
+    pub band: Option<RowBand>,
+
+    /// Number of bands received from this worker: its merged band, or, if the collector merges rows
+    /// itself, its pixels of those rows.
     pub frames: u64,
-    /// Bytes of framebuffers received from this worker.
+    /// Bytes of these bands.
     pub frame_bytes: u64,
-    /// Total time spent reading framebuffers off the wire. Its increase over the elapsed time is how
+    /// Total time spent reading these bands off the wire. Its increase over the elapsed time is how
     /// busy the link from this worker is.
     pub recv_ns: u64,
-    /// Sum of the latencies from the worker starting to send a framebuffer until the collector has
-    /// received it. Only meaningful if the clocks of worker and collector are in sync.
+    /// Sum of the latencies from the worker starting to send a band until the collector has received
+    /// it. Only meaningful if the clocks of worker and collector are in sync.
     pub latency_ns: u64,
 
     /// The worker's Pixelflut clients, from its latest statistics.
@@ -134,6 +144,13 @@ pub struct WorkerInformation {
     pub bytes_per_s: u64,
     pub connections_for_ip: HashMap<IpAddr, u32>,
     pub bytes_per_s_for_ip: HashMap<IpAddr, u64>,
+}
+
+/// A band of canvas rows: `count` rows starting at row `first`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct RowBand {
+    pub first: u32,
+    pub count: u32,
 }
 
 #[expect(clippy::struct_field_names)]

@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use breakwater::statistics::StatisticsInformationEvent;
+use breakwater::statistics::{RowBand, StatisticsInformationEvent};
 use breakwater_parser::{TimeTrackingPixel, get_current_ns_since_unix_epoch, pixels_as_bytes_mut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -187,6 +187,15 @@ impl Rows {
         let pixels = self.pixels(width);
         let pixel_size = size_of::<TimeTrackingPixel>();
         pixels.start * pixel_size..pixels.end * pixel_size
+    }
+}
+
+impl From<Rows> for RowBand {
+    fn from(rows: Rows) -> Self {
+        Self {
+            first: rows.first,
+            count: rows.count,
+        }
     }
 }
 
