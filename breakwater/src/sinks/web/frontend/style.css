@@ -177,6 +177,7 @@ html, body {
 .net-node.worker { padding: 10px 12px; border-radius: 10px; }
 .net-node.worker.compact { gap: 2px; padding: 7px 12px; }
 .net-node.worker.compact .metrics,
+.net-node.worker.compact .out,
 .net-node.worker.compact .band { display: none; }
 .net-node.collector { justify-content: center; padding: 14px 16px; border-radius: 14px; border-color: #3a3a3a; }
 .net-node .head { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; }
@@ -207,6 +208,20 @@ html, body {
 .net-node .metrics dd { margin: 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .net-node.collector .metrics { grid-template-columns: auto auto; justify-content: start; }
 
+/* Bands: one small card next to the worker merging it. */
+.net-node.band {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.net-node.band .rows { font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.net-node.band .line { display: flex; justify-content: space-between; gap: 8px; min-width: 0; }
+.net-node.band .rate { white-space: nowrap; font-variant-numeric: tabular-nums; }
+
 /* The uplink state: a shape and a colour, so that it never relies on colour alone. */
 .status-mark {
   flex: none;
@@ -221,12 +236,15 @@ html, body {
 .net-node[data-load="warning"] { border-color: #fbb315; }
 .net-node[data-load="critical"] { border-color: #dc3c3d; }
 .status-mark.unknown { --status-color: #666; border-radius: 50%; }
-.status-mark.none { --status-color: #666; align-self: center; height: 3px; border-radius: 2px; }
 
 .net-edge path { fill: none; pointer-events: none; }
 .net-edge .base { stroke-linecap: round; opacity: .4; transition: opacity .15s; }
 .net-edge .hit { stroke: transparent; stroke-width: 14px; pointer-events: stroke; }
 .net-edge.idle .base { opacity: 1; }
+/* A worker merging its own pixels: no network traffic, so dotted and without packets. */
+.net-edge.local .base { stroke-width: 2px; stroke-dasharray: 0 5; }
+/* A worker without a band connection to a worker merging rows. */
+.net-edge.missing .base { stroke-dasharray: 4 4; }
 
 .edge-label {
   position: absolute;
@@ -246,6 +264,8 @@ html, body {
 }
 .edge-label strong { font-weight: 600; }
 .edge-label span { color: var(--text-dim); }
+/* Too many bands between workers to label them all: only the hovered ones. */
+.net-stage.dense .edge-label.band:not(.lit) { display: none; }
 
 /* Hovering or focusing something dims everything not connected to it. */
 .net-stage.focusing .net-node:not(.lit),
@@ -287,6 +307,7 @@ html, body {
 .net-legend .name { color: var(--text); }
 .net-legend .ramp { width: 120px; height: 8px; border-radius: 4px; }
 .net-legend .status { display: inline-flex; align-items: center; gap: 6px; }
+.net-legend .local-line { width: 24px; border-top: 2px dotted #777; }
 
 /* While the websocket is down the map keeps its last state, dimmed. */
 .net-stale {

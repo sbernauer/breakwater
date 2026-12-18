@@ -139,11 +139,44 @@ pub struct WorkerInformation {
     /// it. Only meaningful if the clocks of worker and collector are in sync.
     pub latency_ns: u64,
 
+    /// The bands the other workers sent this worker for its rows, from its latest statistics.
+    pub received_bands: ReceivedBands,
+
     /// The worker's Pixelflut clients, from its latest statistics.
     pub connections: u32,
     pub bytes_per_s: u64,
     pub connections_for_ip: HashMap<IpAddr, u32>,
     pub bytes_per_s_for_ip: HashMap<IpAddr, u64>,
+}
+
+/// The bands a worker received from the other workers for its rows, as cumulative counters per
+/// sender. The web UI computes the rates over the time between two snapshots, on the receiving
+/// worker's clock.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ReceivedBands {
+    /// The receiving worker's clock (ns since the UNIX epoch) when it took this snapshot.
+    pub timestamp_ns: u64,
+    /// The workers that have a band connection to it open.
+    pub senders: Vec<BandSenderInformation>,
+}
+
+/// The bands one worker received from another.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct BandSenderInformation {
+    /// The sending worker's id.
+    pub id: String,
+    /// When the receiver started counting (ns since the UNIX epoch). Changes when the counters below
+    /// start over, which they do whenever the sender had no connection open for a moment, e.g.
+    /// after a band map change.
+    pub connected_since_ns: u64,
+    pub bands: u64,
+    /// Bytes of these bands.
+    pub bytes: u64,
+    /// Total time spent reading these bands off the wire.
+    pub recv_ns: u64,
+    /// Sum of the latencies from the sender starting to send a band until it was received. Only
+    /// meaningful if the clocks of both workers are in sync.
+    pub latency_ns: u64,
 }
 
 /// A band of canvas rows: `count` rows starting at row `first`.

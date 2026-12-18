@@ -44,7 +44,10 @@ use crate::{
     canvas::Canvas,
     cli_args::WorkerCliArgs,
     metrics::{self, METRICS_LOG_INTERVAL, WorkerMetrics},
-    protocol::{self, BandMap, Connection, Rows, WorkerConfig, WorkerHello, frame_period},
+    protocol::{
+        self, BandMap, Connection, Rows, WorkerConfig, WorkerHello, WorkerStatistics, frame_period,
+    },
+    worker::owner::ReceivedBandCounters,
 };
 
 /// Backoff between worker sessions (also used while waiting for the collector to become reachable).
@@ -207,6 +210,7 @@ async fn run_session(
     // so nothing is sent.
     let (band_map_tx, band_map_rx) = watch::channel(BandMap::default());
     let inbox = Arc::new(BandInbox::default());
+    let received_bands = Arc::new(ReceivedBandCounters::default());
     let (control_rx, mut control_tx) = connection.into_split();
 
     tokio::select! {
@@ -222,6 +226,7 @@ async fn run_session(
             worker_id,
             band_map_rx.clone(),
             &inbox,
+            &received_bands,
             statistics_information_tx.subscribe(),
             metrics,
         ) => {
@@ -230,7 +235,13 @@ async fn run_session(
         () = sender::send_bands(fb.clone(), config, worker_id, band_map_rx, metrics.clone()) => {
             unreachable!("sending bands never stops");
         }
-        () = owner::accept_bands(band_listener, config, inbox.clone(), metrics.clone()) => {
+        () = owner::accept_bands(
+            band_listener,
+            config,
+            inbox.clone(),
+            received_bands.clone(),
+            metrics.clone(),
+        ) => {
             unreachable!("accepting bands never stops");
         }
     }
@@ -262,7 +273,8 @@ async fn receive_band_maps(
 
 /// Every frame period, sends the collector the rows it merges itself (straight from the
 /// framebuffer) and this worker's merged band, if it owns one. Statistics snapshots (~once per
-/// second) are forwarded as they arrive. Runs until sending fails.
+/// second) are forwarded as they arrive, together with the bands received from the other workers.
+/// Runs until sending fails.
 ///
 /// Per-pixel timestamps are absolute (set by the framebuffer at write time), so nothing needs
 /// re-basing and the receivers resolve ordering themselves. Every message to the collector goes out
@@ -279,6 +291,7 @@ async fn push_to_collector(
     worker_id: Uuid,
     band_map_rx: watch::Receiver<BandMap>,
     inbox: &BandInbox<SocketAddr>,
+    received_bands: &ReceivedBandCounters,
     mut statistics_rx: broadcast::Receiver<StatisticsInformationEvent>,
     metrics: &WorkerMetrics,
 ) -> io::Result<()> {
@@ -329,7 +342,13 @@ async fn push_to_collector(
                 metrics.add_lagged(spanned.saturating_sub(1));
             }
             event = statistics_rx.recv() => match event {
-                Ok(event) => connection.send_statistics(event).await?,
+                Ok(clients) => {
+                    let statistics = WorkerStatistics {
+                        clients,
+                        received_bands: received_bands.snapshot(),
+                    };
+                    connection.send_statistics(statistics).await?;
+                }
                 // Lagged: snapshots are emitted ~once per second into a small buffer with a single
                 // consumer, so lagging shouldn't happen; if it somehow does, skip the dropped ones.
                 // Closed: the aggregator is gone, but the whole session is torn down at that point

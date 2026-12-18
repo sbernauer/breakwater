@@ -5,7 +5,8 @@
 //!   (magic) plus a [`WorkerMessage::Hello`]. The collector replies with a
 //!   [`CollectorMessage::Config`] — it owns canvas geometry, frame rate and the timestamp epoch — and
 //!   then sends the current [`BandMap`] and every later change of it. The worker sends its merged
-//!   band, the rows the collector owns, and periodic statistics, until the connection drops.
+//!   band, the rows the collector owns, and periodic [`WorkerStatistics`], until the connection
+//!   drops.
 //! - A *band* connection to a worker that owns a band. After the magic and a
 //!   [`WorkerMessage::BandHello`], the sender streams that band of its framebuffer.
 //!
@@ -22,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use breakwater::statistics::{RowBand, StatisticsInformationEvent};
+use breakwater::statistics::{ReceivedBands, RowBand, StatisticsInformationEvent};
 use breakwater_parser::{TimeTrackingPixel, get_current_ns_since_unix_epoch, pixels_as_bytes_mut};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -105,10 +106,18 @@ pub enum WorkerMessage {
     /// that the per-pixel timestamps already assume.
     Band { sent_at_ns: u64, rows: Rows },
 
-    /// A periodic statistics snapshot, already aggregated per IP by the worker (~once per second)
-    /// and cumulative within this connection's session. Self-contained — no raw bytes follow. Only
-    /// sent on the control connection.
-    Statistics(Box<StatisticsInformationEvent>),
+    /// A periodic statistics snapshot (~once per second). Self-contained — no raw bytes follow.
+    /// Only sent on the control connection.
+    Statistics(Box<WorkerStatistics>),
+}
+
+/// What a worker reports about itself about once a second. Cumulative within its session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkerStatistics {
+    /// The worker's Pixelflut clients, already aggregated per IP.
+    pub clients: StatisticsInformationEvent,
+    /// The bands the other workers sent it for its rows.
+    pub received_bands: ReceivedBands,
 }
 
 /// What a worker tells the collector about itself on connect.
@@ -286,7 +295,7 @@ pub enum WorkerData {
         /// sender clock ahead of the receiver's).
         latency: Duration,
     },
-    Statistics(Box<StatisticsInformationEvent>),
+    Statistics(Box<WorkerStatistics>),
 }
 
 /// A length-delimited, postcard-framed connection over some byte stream, or one half of one. It
@@ -355,8 +364,8 @@ impl<S: AsyncWrite + Unpin> Connection<S> {
     }
 
     /// Worker side: send a statistics snapshot.
-    pub async fn send_statistics(&mut self, event: StatisticsInformationEvent) -> io::Result<()> {
-        self.send_message(&WorkerMessage::Statistics(Box::new(event)))
+    pub async fn send_statistics(&mut self, statistics: WorkerStatistics) -> io::Result<()> {
+        self.send_message(&WorkerMessage::Statistics(Box::new(statistics)))
             .await
     }
 
@@ -437,7 +446,7 @@ impl<S: AsyncRead + Unpin> Connection<S> {
                     latency,
                 })
             }
-            WorkerMessage::Statistics(event) => Ok(WorkerData::Statistics(event)),
+            WorkerMessage::Statistics(statistics) => Ok(WorkerData::Statistics(statistics)),
             WorkerMessage::Hello(_) | WorkerMessage::BandHello { .. } => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unexpected hello mid-stream",
@@ -740,9 +749,15 @@ mod tests {
             .await
             .unwrap();
         worker
-            .send_statistics(StatisticsInformationEvent {
-                bytes: 1234,
-                ..Default::default()
+            .send_statistics(WorkerStatistics {
+                clients: StatisticsInformationEvent {
+                    bytes: 1234,
+                    ..Default::default()
+                },
+                received_bands: ReceivedBands {
+                    timestamp_ns: 5678,
+                    senders: Vec::new(),
+                },
             })
             .await
             .unwrap();
@@ -770,7 +785,10 @@ mod tests {
             .await
             .unwrap()
         {
-            WorkerData::Statistics(event) => assert_eq!(event.bytes, 1234),
+            WorkerData::Statistics(statistics) => {
+                assert_eq!(statistics.clients.bytes, 1234);
+                assert_eq!(statistics.received_bands.timestamp_ns, 5678);
+            }
             WorkerData::Band { .. } => panic!("expected statistics second"),
         }
     }

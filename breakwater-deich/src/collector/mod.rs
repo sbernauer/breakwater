@@ -29,7 +29,7 @@ use std::{
 use breakwater::{
     sinks::start_sinks,
     statistics::{
-        ClusterInformation, RowBand, STATS_REPORT_INTERVAL, StatisticsEvent,
+        ClusterInformation, ReceivedBands, RowBand, STATS_REPORT_INTERVAL, StatisticsEvent,
         StatisticsInformationEvent, StatisticsSaveMode, WorkerInformation,
     },
 };
@@ -55,7 +55,7 @@ use crate::{
     metrics::{self, BandReceiveMetrics, METRICS_LOG_INTERVAL, StatisticsMetrics},
     protocol::{
         self, ACCEPT_ERROR_BACKOFF, BandMap, Connection, Rows, WorkerConfig, WorkerData,
-        frame_period,
+        WorkerStatistics, frame_period,
     },
 };
 
@@ -119,7 +119,7 @@ impl Membership {
 
 /// A worker's connection to us, as shown on the web UI's network map. The counters are cumulative
 /// over the connection, the web UI computes the rates.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct WorkerLink {
     peer: SocketAddr,
     connected_since_ns: u64,
@@ -127,6 +127,8 @@ struct WorkerLink {
     frame_bytes: u64,
     recv_ns: u64,
     latency_ns: u64,
+    /// From the worker's latest statistics.
+    received_bands: ReceivedBands,
 }
 
 impl WorkerLink {
@@ -138,6 +140,7 @@ impl WorkerLink {
             frame_bytes: 0,
             recv_ns: 0,
             latency_ns: 0,
+            received_bands: ReceivedBands::default(),
         }
     }
 
@@ -167,6 +170,7 @@ impl WorkerLink {
             frame_bytes: self.frame_bytes,
             recv_ns: self.recv_ns,
             latency_ns: self.latency_ns,
+            received_bands: self.received_bands.clone(),
             connections: statistics.map_or(0, |s| s.connections),
             bytes_per_s: statistics.map_or(0, |s| s.bytes_per_s),
             connections_for_ip: statistics
@@ -545,13 +549,24 @@ async fn receive_from_worker(
                 // band it superseded, if the render loop hasn't merged that one yet.
                 buffer = inbox.put(&worker_id, ReceivedBand { pixels, buffer });
             }
-            WorkerData::Statistics(event) => {
+            WorkerData::Statistics(worker_statistics) => {
+                let WorkerStatistics {
+                    clients,
+                    received_bands,
+                } = *worker_statistics;
                 // Fold this snapshot's increase into the grand totals; the publisher reads the
                 // result on its next tick.
                 statistics
                     .lock()
                     .expect("collector statistics lock poisoned")
-                    .record(worker_id, *event);
+                    .record(worker_id, clients);
+                if let Some(link) = links
+                    .lock()
+                    .expect("links lock poisoned")
+                    .get_mut(&worker_id)
+                {
+                    link.received_bands = received_bands;
+                }
             }
         }
     }
@@ -671,7 +686,7 @@ async fn publish_statistics(
                     .lock()
                     .expect("links lock poisoned")
                     .iter()
-                    .map(|(&worker_id, link)| (worker_id, *link))
+                    .map(|(&worker_id, link)| (worker_id, link.clone()))
                     .collect();
                 let statistics = statistics
                     .lock()
@@ -681,8 +696,8 @@ async fn publish_statistics(
                     timestamp_ns: get_current_ns_since_unix_epoch(),
                     fps,
                     workers: links
-                        .iter()
-                        .map(|&(worker_id, link)| {
+                        .into_iter()
+                        .map(|(worker_id, link)| {
                             link.information(
                                 worker_id,
                                 weights.get(&worker_id).copied().unwrap_or_default(),
