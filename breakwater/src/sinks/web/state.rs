@@ -8,6 +8,8 @@ use axum::extract::ws::Utf8Bytes;
 use bytes::Bytes;
 use tokio::{sync::broadcast, time::Instant};
 
+use crate::sinks::web::web_stats::WebStats;
+
 /// Tracks the timestamps of recent chat messages per IP address, shared across all connections so
 /// the rate limit applies per IP rather than per connection.
 pub type ChatRateLimiter = Arc<Mutex<HashMap<IpAddr, VecDeque<Instant>>>>;
@@ -32,4 +34,6 @@ pub struct WebState {
     pub height: usize,
     /// Pixelflut endpoints to advertise to users, sent once on connect.
     pub advertised_endpoints: Vec<String>,
+    /// Compression and per-viewer traffic, for the web UI's network map.
+    pub web_stats: Arc<WebStats>,
 }

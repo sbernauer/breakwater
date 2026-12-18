@@ -1,20 +1,25 @@
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
 use axum::{
     extract::{
-        ConnectInfo, State, WebSocketUpgrade,
+        ConnectInfo, Query, State, WebSocketUpgrade,
         ws::{Message, Utf8Bytes, WebSocket},
     },
+    http::{HeaderMap, header::USER_AGENT},
     response::Response,
 };
 use futures::{SinkExt, StreamExt, stream::SplitSink};
 use tokio::{sync::broadcast, time::Instant};
 use tracing::trace;
 
-use crate::sinks::web::state::{ChatRateLimiter, WebState};
+use crate::sinks::web::{
+    state::{ChatRateLimiter, WebState},
+    web_stats::{Agent, ViewerCounters},
+};
 
 /// Maximum length (in characters) of a chat username and message. Enforced server-side so a crafted
 /// client can't bypass the frontend's `maxlength` and blow up the UI.
@@ -56,6 +61,12 @@ pub const FRONTEND_FILES: &[(&str, &str, &str)] = &[
         JAVASCRIPT,
         include_str!("frontend/connection.js"),
     ),
+    ("/tabs.js", JAVASCRIPT, include_str!("frontend/tabs.js")),
+    (
+        "/network.js",
+        JAVASCRIPT,
+        include_str!("frontend/network.js"),
+    ),
     ("/canvas.js", JAVASCRIPT, include_str!("frontend/canvas.js")),
     (
         "/endpoints.js",
@@ -76,9 +87,23 @@ pub const FRONTEND_FILES: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Both websockets take the page's viewer id as `?viewer=<id>`, see `web_stats`. A map instead of a
+/// struct, so that a malformed query string doesn't fail the request.
+type ViewerQuery = Query<HashMap<String, String>>;
+
+fn agent(headers: &HeaderMap) -> Agent {
+    Agent::from_user_agent(
+        headers
+            .get(USER_AGENT)
+            .and_then(|value| value.to_str().ok()),
+    )
+}
+
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     ConnectInfo(who): ConnectInfo<SocketAddr>,
+    Query(query): ViewerQuery,
+    headers: HeaderMap,
     State(state): State<WebState>,
 ) -> Response {
     // `to_canonical` turns IPv4-mapped IPv6 addresses (which is what we get for legacy IP clients on
@@ -87,12 +112,22 @@ pub async fn ws_handler(
     // the statistics.
     let ip = who.ip().to_canonical();
 
-    ws.on_upgrade(move |socket| handle_socket(socket, ip, state))
+    let viewer_id = query.get("viewer").cloned();
+    let agent = agent(&headers);
+
+    ws.on_upgrade(move |socket| handle_socket(socket, ip, viewer_id, agent, state))
 }
 
 /// Serves the JSON messages (hello, statistics and chat) of one client. Frames have their own
 /// websocket, see [`frames_ws_handler`].
-async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
+async fn handle_socket(
+    socket: WebSocket,
+    ip: IpAddr,
+    viewer_id: Option<String>,
+    agent: Agent,
+    state: WebState,
+) {
+    let viewer = state.web_stats.join(viewer_id.as_deref(), agent);
     // Split so we can read incoming chat messages and write outgoing stats/chat concurrently.
     let (mut sender, mut receiver) = socket.split();
 
@@ -109,7 +144,7 @@ async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
         "chat_history_len": CHAT_HISTORY_LEN,
     })
     .to_string();
-    if sender.send(Message::Text(hello.into())).await.is_err() {
+    if send_json(&mut sender, &viewer, hello.into()).await.is_err() {
         return;
     }
 
@@ -132,7 +167,7 @@ async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
 
     // Replay the recent messages, so that the chat isn't empty for clients that only join now.
     for message in chat_history {
-        if sender.send(Message::Text(message)).await.is_err() {
+        if send_json(&mut sender, &viewer, message).await.is_err() {
             return;
         }
     }
@@ -141,7 +176,7 @@ async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
         tokio::select! {
             stats_msg = stats_rx.recv() => match stats_msg {
                 Ok(json) => {
-                    if sender.send(Message::Text(json)).await.is_err() {
+                    if send_json(&mut sender, &viewer, json).await.is_err() {
                         break;
                     }
                 }
@@ -150,7 +185,7 @@ async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
             },
             chat_msg = chat_rx.recv() => match chat_msg {
                 Ok(json) => {
-                    if sender.send(Message::Text(json)).await.is_err() {
+                    if send_json(&mut sender, &viewer, json).await.is_err() {
                         break;
                     }
                 }
@@ -168,15 +203,40 @@ async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
     }
 }
 
+/// Sends a JSON message and counts it as traffic of `viewer`.
+async fn send_json(
+    sender: &mut SplitSink<WebSocket, Message>,
+    viewer: &ViewerCounters,
+    json: Utf8Bytes,
+) -> Result<(), axum::Error> {
+    let len = json.as_str().len();
+    sender.send(Message::Text(json)).await?;
+    viewer.record_json(len);
+    Ok(())
+}
+
 /// The frames get a websocket of their own, so that a client can stop receiving them (e.g. while
 /// it shows something else than the canvas) and still get statistics and chat on `/ws`.
-pub async fn frames_ws_handler(ws: WebSocketUpgrade, State(state): State<WebState>) -> Response {
-    ws.on_upgrade(move |socket| handle_frames_socket(socket, state))
+pub async fn frames_ws_handler(
+    ws: WebSocketUpgrade,
+    Query(query): ViewerQuery,
+    headers: HeaderMap,
+    State(state): State<WebState>,
+) -> Response {
+    let viewer_id = query.get("viewer").cloned();
+    let agent = agent(&headers);
+    ws.on_upgrade(move |socket| handle_frames_socket(socket, viewer_id, agent, state))
 }
 
 /// Sends every compressed frame to the client. The frames are only encoded while at least one
 /// client is subscribed, see `WebSink::encode_loop`.
-async fn handle_frames_socket(socket: WebSocket, state: WebState) {
+async fn handle_frames_socket(
+    socket: WebSocket,
+    viewer_id: Option<String>,
+    agent: Agent,
+    state: WebState,
+) {
+    let viewer = state.web_stats.join(viewer_id.as_deref(), agent);
     let (mut sender, mut receiver) = socket.split();
     let mut frame_rx = state.frame_tx.subscribe();
 
@@ -184,15 +244,18 @@ async fn handle_frames_socket(socket: WebSocket, state: WebState) {
         tokio::select! {
             frame = frame_rx.recv() => match frame {
                 Ok(frame) => {
+                    let len = frame.len();
                     if sender.send(Message::Binary(frame)).await.is_err() {
                         // Client disconnected.
                         break;
                     }
+                    viewer.record_frame(len);
                 }
                 // This client fell behind: skip the dropped frames and continue with the newest one.
                 // This is what throttles slow clients to a lower frame rate.
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     trace!(skipped, "web client lagging behind, dropping frames");
+                    viewer.record_skipped_frames(skipped);
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },

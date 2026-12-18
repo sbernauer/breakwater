@@ -16,17 +16,21 @@
 pub mod stats;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
 };
 
 use breakwater::{
     sinks::start_sinks,
     statistics::{
-        STATS_REPORT_INTERVAL, StatisticsEvent, StatisticsInformationEvent, StatisticsSaveMode,
+        ClusterInformation, STATS_REPORT_INTERVAL, StatisticsEvent, StatisticsInformationEvent,
+        StatisticsSaveMode, WorkerInformation,
     },
 };
 use breakwater_parser::{SimpleFrameBuffer, TimeTrackingPixel, get_current_ns_since_unix_epoch};
@@ -102,6 +106,76 @@ impl Membership {
     }
 }
 
+/// A worker's connection to us, as shown on the web UI's network map. The counters are cumulative
+/// over the connection, the web UI computes the rates.
+#[derive(Clone, Copy, Debug)]
+struct WorkerLink {
+    peer: SocketAddr,
+    connected_since_ns: u64,
+    frames: u64,
+    frame_bytes: u64,
+    recv_ns: u64,
+    latency_ns: u64,
+}
+
+impl WorkerLink {
+    fn new(peer: SocketAddr) -> Self {
+        Self {
+            peer,
+            connected_since_ns: get_current_ns_since_unix_epoch(),
+            frames: 0,
+            frame_bytes: 0,
+            recv_ns: 0,
+            latency_ns: 0,
+        }
+    }
+
+    fn record_frame(&mut self, recv_duration: Duration, latency: Duration, bytes: u64) {
+        self.frames += 1;
+        self.frame_bytes += bytes;
+        self.recv_ns = self.recv_ns.saturating_add(recv_duration.as_nanos() as u64);
+        self.latency_ns = self.latency_ns.saturating_add(latency.as_nanos() as u64);
+    }
+
+    /// Describes the worker for [`ClusterInformation`]. `statistics` is the worker's latest
+    /// statistics snapshot, `None` if it hasn't sent one yet.
+    fn information(
+        &self,
+        worker_id: Uuid,
+        statistics: Option<&StatisticsInformationEvent>,
+    ) -> WorkerInformation {
+        WorkerInformation {
+            id: worker_id.to_string(),
+            address: self.peer,
+            connected_since_ns: self.connected_since_ns,
+            frames: self.frames,
+            frame_bytes: self.frame_bytes,
+            recv_ns: self.recv_ns,
+            latency_ns: self.latency_ns,
+            connections: statistics.map_or(0, |s| s.connections),
+            bytes_per_s: statistics.map_or(0, |s| s.bytes_per_s),
+            connections_for_ip: statistics
+                .map(|s| s.connections_for_ip.clone())
+                .unwrap_or_default(),
+            bytes_per_s_for_ip: statistics
+                .map(|s| s.bytes_per_s_for_ip.clone())
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// The connected workers' links, keyed by UUID. Written by the worker connections on (dis)connect
+/// and per band, read by [`publish_statistics`] — a `std` (sync) `Mutex` because every critical
+/// section is a short map op that never crosses an `.await`.
+type Links = Arc<Mutex<HashMap<Uuid, WorkerLink>>>;
+
+/// How the render loop keeps up, for the web UI's network map. The counters are cumulative.
+#[derive(Default)]
+struct RenderCounters {
+    renders: AtomicU64,
+    render_ns: AtomicU64,
+}
+
 /// Collector-wide statistics, shared between the worker-connection tasks (which feed it) and
 /// [`publish_statistics`] (which reads it).
 type SharedStatistics = Arc<Mutex<CollectorStatistics>>;
@@ -129,6 +203,7 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
 
     let inbox = Arc::new(BandInbox::<Uuid>::default());
     let membership = Arc::new(Membership::new(config.height));
+    let links = Links::default();
 
     // Persistent per-IP statistics: seed the grand totals from the save file (if any) so the "big
     // numbers" survive restarts; the live per-worker view is rebuilt as workers (re)connect.
@@ -173,13 +248,23 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
         listener,
         inbox.clone(),
         membership,
+        links.clone(),
         statistics.clone(),
         metrics.clone(),
         config,
     ));
-    let render_task = tokio::spawn(render_loop(inbox.clone(), render_fb.clone(), config));
+    let render_counters = Arc::new(RenderCounters::default());
+    let render_task = tokio::spawn(render_loop(
+        inbox.clone(),
+        render_counters.clone(),
+        render_fb.clone(),
+        config,
+    ));
     let publish_task = tokio::spawn(publish_statistics(
         statistics.clone(),
+        links,
+        render_counters,
+        config.fps,
         statistics_information_tx,
         statistics_save_mode,
     ));
@@ -232,6 +317,7 @@ async fn accept_workers(
     listener: TcpListener,
     inbox: Arc<BandInbox<Uuid>>,
     membership: Arc<Membership>,
+    links: Links,
     statistics: SharedStatistics,
     metrics: Arc<CollectorMetrics>,
     config: WorkerConfig,
@@ -247,12 +333,17 @@ async fn accept_workers(
                 continue;
             }
         };
+        // On a dual-stack listener, IPv4 workers show up as IPv4-mapped IPv6 addresses
+        // (`::ffff:10.0.0.11`). Turn them back into plain IPv4 addresses for the logs, the band map
+        // and the network map, just like the Pixelflut server does for its clients.
+        let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
 
         // The JoinSet keeps finished tasks until they are joined, so reap them here.
         while connections.try_join_next().is_some() {}
 
         let inbox = inbox.clone();
         let membership = membership.clone();
+        let links = links.clone();
         let statistics = statistics.clone();
         let metrics = metrics.clone();
         connections.spawn(async move {
@@ -262,6 +353,7 @@ async fn accept_workers(
                 config,
                 &inbox,
                 &membership,
+                &links,
                 &statistics,
                 &metrics,
             )
@@ -279,13 +371,18 @@ async fn accept_workers(
 }
 
 /// Reads the worker's hello, registers it, serves it until the connection drops, then deregisters
-/// it (and drops it from the band map and its statistics baseline).
+/// it (and drops it from the band map, the links and its statistics baseline).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the collector's shared state, passed down once"
+)]
 async fn handle_worker(
     stream: TcpStream,
     peer: SocketAddr,
     config: WorkerConfig,
     inbox: &BandInbox<Uuid>,
     membership: &Membership,
+    links: &Links,
     statistics: &SharedStatistics,
     metrics: &CollectorMetrics,
 ) -> io::Result<()> {
@@ -302,12 +399,15 @@ async fn handle_worker(
         return Ok(());
     }
 
-    // Other workers reach this one's band port at the IP its control connection comes from. An
-    // IPv4-mapped IPv6 address would work as well, but reads better as plain IPv4.
+    // Other workers reach this one's band port at the IP its control connection comes from.
     let member = Member {
         merge_weight: hello.merge_weight,
-        band_address: SocketAddr::new(peer.ip().to_canonical(), hello.band_port),
+        band_address: SocketAddr::new(peer.ip(), hello.band_port),
     };
+    links
+        .lock()
+        .expect("links lock poisoned")
+        .insert(worker_id, WorkerLink::new(peer));
     info!(
         %worker_id,
         %peer,
@@ -317,7 +417,7 @@ async fn handle_worker(
     );
 
     let result = serve_worker(
-        connection, worker_id, member, config, inbox, membership, statistics, metrics,
+        connection, worker_id, member, config, inbox, membership, links, statistics, metrics,
     )
     .await;
 
@@ -325,6 +425,10 @@ async fn handle_worker(
     // series again, which this would remove.
     metrics.forget(worker_id);
     membership.leave(worker_id);
+    links
+        .lock()
+        .expect("links lock poisoned")
+        .remove(&worker_id);
     inbox.deregister(&worker_id);
     // Drop this worker's baseline so its next session accumulates from zero; its already-folded
     // grand totals stay.
@@ -354,6 +458,7 @@ async fn serve_worker(
     config: WorkerConfig,
     inbox: &BandInbox<Uuid>,
     membership: &Membership,
+    links: &Links,
     statistics: &SharedStatistics,
     metrics: &CollectorMetrics,
 ) -> io::Result<()> {
@@ -363,7 +468,7 @@ async fn serve_worker(
 
     let (reader, writer) = connection.into_split();
     tokio::select! {
-        result = receive_from_worker(reader, worker_id, config, inbox, statistics, metrics) => result,
+        result = receive_from_worker(reader, worker_id, config, inbox, links, statistics, metrics) => result,
         result = send_band_maps(writer, band_map_rx) => result,
     }
 }
@@ -390,6 +495,7 @@ async fn receive_from_worker(
     worker_id: Uuid,
     config: WorkerConfig,
     inbox: &BandInbox<Uuid>,
+    links: &Links,
     statistics: &SharedStatistics,
     metrics: &CollectorMetrics,
 ) -> io::Result<()> {
@@ -404,8 +510,15 @@ async fn receive_from_worker(
                 recv_duration,
                 latency,
             } => {
-                let bytes = pixels.len() * size_of::<TimeTrackingPixel>();
-                recorder.observe_band(recv_duration, latency, bytes as u64);
+                let bytes = (pixels.len() * size_of::<TimeTrackingPixel>()) as u64;
+                recorder.observe_band(recv_duration, latency, bytes);
+                if let Some(link) = links
+                    .lock()
+                    .expect("links lock poisoned")
+                    .get_mut(&worker_id)
+                {
+                    link.record_frame(recv_duration, latency, bytes);
+                }
                 // Hand the band to the render loop, and receive the next one into the buffer of the
                 // band it superseded, if the render loop hasn't merged that one yet.
                 buffer = inbox.put(&worker_id, ReceivedBand { pixels, buffer });
@@ -432,6 +545,7 @@ async fn receive_from_worker(
 /// "newer" than real content).
 async fn render_loop(
     inbox: Arc<BandInbox<Uuid>>,
+    render_counters: Arc<RenderCounters>,
     render_fb: Arc<SimpleFrameBuffer>,
     config: WorkerConfig,
 ) {
@@ -454,6 +568,7 @@ async fn render_loop(
         // Merging and drawing take milliseconds, so they run on the blocking pool instead of
         // stalling a runtime worker thread.
         let render_fb = render_fb.clone();
+        let started = Instant::now();
         let (rendered_canvas, merged_bands) = spawn_blocking(move || {
             for band in &bands {
                 canvas.merge(band.pixels.start, band.pixels());
@@ -463,6 +578,10 @@ async fn render_loop(
         })
         .await
         .expect("rendering the canvas panicked");
+        render_counters.renders.fetch_add(1, Relaxed);
+        render_counters
+            .render_ns
+            .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
 
         canvas = rendered_canvas;
         inbox.recycle(merged_bands);
@@ -497,11 +616,15 @@ async fn log_metrics(metrics: Arc<CollectorMetrics>, inbox: Arc<BandInbox<Uuid>>
 
 /// Runs for the whole process lifetime, doing two things on their own intervals:
 /// - every [`STATS_REPORT_INTERVAL`], publishes the aggregated event on the broadcast channel the
-///   sinks already consume — so the overlay renders the merged, per-IP view with no extra work;
+///   sinks already consume — so the overlay renders the merged, per-IP view with no extra work. The
+///   event also carries the per-worker view as [`ClusterInformation`], for the web UI's network map;
 /// - every configured save interval (when enabled), persists the grand totals to the save file so
 ///   the "big numbers" survive a collector restart.
 async fn publish_statistics(
     statistics: SharedStatistics,
+    links: Links,
+    render_counters: Arc<RenderCounters>,
+    fps: u32,
     statistics_information_tx: broadcast::Sender<StatisticsInformationEvent>,
     save_mode: StatisticsSaveMode,
 ) {
@@ -519,10 +642,30 @@ async fn publish_statistics(
     loop {
         tokio::select! {
             _ = report.tick() => {
-                let event = statistics
+                // Copy the links out first, so that we never hold both locks at once.
+                let links: Vec<(Uuid, WorkerLink)> = links
                     .lock()
-                    .expect("collector statistics lock poisoned")
-                    .published_event();
+                    .expect("links lock poisoned")
+                    .iter()
+                    .map(|(&worker_id, link)| (worker_id, *link))
+                    .collect();
+                let statistics = statistics
+                    .lock()
+                    .expect("collector statistics lock poisoned");
+                let mut event = statistics.published_event();
+                event.cluster = Some(ClusterInformation {
+                    timestamp_ns: get_current_ns_since_unix_epoch(),
+                    fps,
+                    workers: links
+                        .iter()
+                        .map(|(worker_id, link)| {
+                            link.information(*worker_id, statistics.latest(*worker_id))
+                        })
+                        .collect(),
+                    renders: render_counters.renders.load(Relaxed),
+                    render_ns: render_counters.render_ns.load(Relaxed),
+                });
+                drop(statistics);
                 // A send error just means no sink is currently subscribed; nothing to do about it.
                 let _ = statistics_information_tx.send(event);
             }
@@ -538,5 +681,51 @@ async fn publish_statistics(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+
+    use super::*;
+
+    #[test]
+    fn worker_information_keeps_the_clients_of_each_worker_apart() {
+        let (w1, w2) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let (v4, v6): (IpAddr, IpAddr) = ("1.2.3.4".parse().unwrap(), "::1".parse().unwrap());
+        let clients = |ip: IpAddr, bytes_per_s: u64| StatisticsInformationEvent {
+            connections: 1,
+            bytes_per_s,
+            connections_for_ip: HashMap::from([(ip, 1)]),
+            bytes_per_s_for_ip: HashMap::from([(ip, bytes_per_s)]),
+            ..Default::default()
+        };
+        let mut statistics = CollectorStatistics::default();
+        statistics.record(w1, clients(v4, 100));
+        statistics.record(w2, clients(v6, 200));
+
+        let mut link = WorkerLink::new("[::1]:4000".parse().unwrap());
+        link.record_frame(Duration::from_millis(5), Duration::from_millis(7), 64);
+        link.record_frame(Duration::from_millis(3), Duration::from_millis(9), 64);
+
+        let first = link.information(w1, statistics.latest(w1));
+        assert_eq!(first.id, w1.to_string());
+        assert_eq!(first.frames, 2);
+        assert_eq!(first.frame_bytes, 128);
+        assert_eq!(first.recv_ns, 8_000_000);
+        assert_eq!(first.latency_ns, 16_000_000);
+        assert_eq!(first.bytes_per_s, 100);
+        assert_eq!(first.connections_for_ip, HashMap::from([(v4, 1)]));
+        assert_eq!(first.bytes_per_s_for_ip, HashMap::from([(v4, 100)]));
+
+        let second = link.information(w2, statistics.latest(w2));
+        assert_eq!(second.connections_for_ip, HashMap::from([(v6, 1)]));
+        assert_eq!(second.bytes_per_s_for_ip, HashMap::from([(v6, 200)]));
+
+        // A worker that hasn't sent statistics yet has no clients.
+        let fresh = link.information(Uuid::from_u128(3), None);
+        assert_eq!(fresh.connections, 0);
+        assert!(fresh.connections_for_ip.is_empty());
     }
 }

@@ -4,7 +4,7 @@
 // Modules subscribe to the messages they need with `on(type, handler)`. They do so while they are
 // loaded, i.e. before `main.js` calls `connect()`.
 
-import { wsUrl } from "./util.js";
+import { viewerId, wsUrl } from "./util.js";
 
 const messageHandlers = new Map();
 const connectionHandlers = [];
@@ -40,7 +40,7 @@ export function connect() {
   if (document.hidden) {
     return;
   }
-  socket = new WebSocket(wsUrl("/ws"));
+  socket = new WebSocket(wsUrl(`/ws?viewer=${viewerId}`));
 
   socket.onopen = () => {
     for (const handler of connectionHandlers) {

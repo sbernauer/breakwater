@@ -118,7 +118,7 @@ function renderTopList() {
 // Wire up the traffic/total switch: persist the mode, update the active button + heading label,
 // and re-render straight away from the cached snapshot.
 const topSortLabel = document.getElementById("top-sort-label");
-const segBtns = document.querySelectorAll(".seg-btn");
+const segBtns = document.querySelectorAll(".top-head .seg-btn");
 function applyTopSortMode() {
   segBtns.forEach((b) => b.classList.toggle("active", b.dataset.mode === topSortMode));
   topSortLabel.textContent = topSortMode; // "traffic" | "total" | "denied"
