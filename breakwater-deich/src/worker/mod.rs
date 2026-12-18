@@ -60,7 +60,7 @@ pub async fn run(args: WorkerCliArgs) -> eyre::Result<()> {
 
     // Created once for the whole process so the metrics accumulate across sessions.
     let metrics = Arc::new(WorkerMetrics::new().context("failed to register worker metrics")?);
-    metrics::serve(args.prometheus.prometheus_listen_address)?;
+    metrics::serve(args.prometheus_listen_address)?;
 
     tokio::select! {
         // `session_loop` never returns on its own — it just keeps (re)starting sessions.

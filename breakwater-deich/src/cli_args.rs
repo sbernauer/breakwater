@@ -81,8 +81,9 @@ pub struct WorkerCliArgs {
     #[clap(long, value_enum, default_value_t)]
     pub parser: ParserImplementation,
 
-    #[clap(flatten)]
-    pub prometheus: PrometheusCliArgs,
+    /// Address to serve Prometheus metrics on. They are also summarized in the log regularly.
+    #[clap(long, default_value = "[::]:9100", help_heading = "Prometheus options")]
+    pub prometheus_listen_address: SocketAddr,
 }
 
 #[derive(clap::Args, Debug)]
@@ -120,8 +121,11 @@ pub struct CollectorCliArgs {
     #[clap(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
     pub fps: u32,
 
-    #[clap(flatten)]
-    pub prometheus: PrometheusCliArgs,
+    /// Address to serve Prometheus metrics on. They are also summarized in the log regularly.
+    ///
+    /// The default differs from the workers' one, so that a worker can run on the collector's host.
+    #[clap(long, default_value = "[::]:9101", help_heading = "Prometheus options")]
+    pub prometheus_listen_address: SocketAddr,
 
     #[clap(flatten)]
     pub statistics_save_file: StatisticsSaveFileCliArgs,
@@ -130,21 +134,9 @@ pub struct CollectorCliArgs {
     pub sinks: SinkCliArgs,
 }
 
-/// Prometheus metrics options, shared by both roles. Enabled by default (like breakwater): each node
-/// serves `/metrics` on this address. Metrics are also summarized to the log on an interval, so
-/// they're available even without a scraper.
-#[derive(clap::Args, Debug)]
-#[command(next_help_heading = "Prometheus options")]
-pub struct PrometheusCliArgs {
-    /// Address to serve Prometheus metrics on. Workers and the collector run on separate hosts, so
-    /// the same default port is fine for all of them; override it if you colocate roles on one host.
-    #[clap(long, default_value = "[::]:9100")]
-    pub prometheus_listen_address: SocketAddr,
-}
-
 #[cfg(test)]
 mod tests {
-    use clap::{CommandFactory, FromArgMatches};
+    use clap::{CommandFactory, FromArgMatches, Parser};
 
     use super::*;
 
@@ -172,6 +164,28 @@ mod tests {
             error.to_string().contains("breakwater-deich collector"),
             "the error should show the collector's usage, got: {error}"
         );
+    }
+
+    /// A worker runs on the collector's host too, so their default listen addresses must differ.
+    #[test]
+    fn a_worker_and_the_collector_can_share_a_host_with_their_defaults() {
+        let parse = |role| match CliArgs::parse_from(["breakwater-deich", role]).role {
+            Role::Worker(args) => [
+                args.network_listener.listen_addresses,
+                vec![args.band_listen_address, args.prometheus_listen_address],
+            ]
+            .concat(),
+            Role::Collector(args) => vec![args.listen_address, args.prometheus_listen_address],
+        };
+        let worker = parse("worker");
+        let collector = parse("collector");
+
+        for address in &collector {
+            assert!(
+                !worker.iter().any(|w| w.port() == address.port()),
+                "the collector's {address} clashes with a worker's default"
+            );
+        }
     }
 
     #[test]

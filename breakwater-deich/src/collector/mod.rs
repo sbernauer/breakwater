@@ -48,7 +48,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
-    band::{BandInbox, Member, ReceivedBand, assign_bands},
+    band::{BandInbox, Member, ReceivedBand, assign_bands, unreachable_bands},
     canvas::Canvas,
     cli_args::CollectorCliArgs,
     collector::stats::CollectorStatistics,
@@ -77,9 +77,23 @@ impl Membership {
 
     /// Adds a worker and publishes the band map with it. Returns a receiver of the band map whose
     /// current value already includes the worker.
+    ///
+    /// Warns once a worker's band becomes unreachable for the others, see [`unreachable_bands`].
     fn join(&self, worker_id: Uuid, member: Member) -> watch::Receiver<BandMap> {
         let mut members = self.members.lock().expect("membership lock poisoned");
+        let unreachable_before = unreachable_bands(&members);
         members.insert(worker_id, member);
+        for unreachable in unreachable_bands(&members) {
+            if !unreachable_before.contains(&unreachable) {
+                warn!(
+                    worker_id = %unreachable,
+                    band_address = %members[&unreachable].band_address,
+                    "Workers on other hosts can't send this worker its band, as it connected to the \
+                    collector at a loopback address. Point its --collector-address at an address \
+                    of this host that the other workers can reach"
+                );
+            }
+        }
         self.publish(&members);
         self.band_map_tx.subscribe()
     }
@@ -232,7 +246,7 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
         BandReceiveMetrics::new("collector", "worker")
             .context("failed to register collector metrics")?,
     );
-    metrics::serve(args.prometheus.prometheus_listen_address)?;
+    metrics::serve(args.prometheus_listen_address)?;
 
     // The breakwater sinks expect the memory layout of a [`SimpleFrameBuffer`], so the render loop
     // draws the merged canvas into one for them to consume.

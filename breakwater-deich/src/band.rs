@@ -78,6 +78,22 @@ pub fn assign_bands(height: u32, members: &BTreeMap<Uuid, Member>) -> BandMap {
     BandMap { bands }
 }
 
+/// The members merging rows whose band address is a loopback address, while other members connect
+/// from other hosts, which can't reach that address. A band address uses the IP the member
+/// connected to the collector from, so such a member runs on the collector's host and connected to
+/// it at localhost.
+pub fn unreachable_bands(members: &BTreeMap<Uuid, Member>) -> Vec<Uuid> {
+    let is_loopback = |member: &Member| member.band_address.ip().is_loopback();
+    if members.values().all(is_loopback) {
+        return Vec::new();
+    }
+    members
+        .iter()
+        .filter(|(_, member)| member.merge_weight > 0 && is_loopback(member))
+        .map(|(&worker_id, _)| worker_id)
+        .collect()
+}
+
 /// A band a sender sent, received into the start of a pooled buffer.
 pub struct ReceivedBand {
     /// Where the band's pixels go in the canvas.
@@ -284,6 +300,28 @@ mod tests {
         assert_eq!(band_map.rows_of(ids[0]), Some(Rows { first: 0, count: 5 }));
         assert_eq!(band_map.rows_of(ids[1]), None);
         assert_eq!(band_map.rows_of(ids[2]), Some(Rows { first: 5, count: 5 }));
+    }
+
+    #[test]
+    fn a_loopback_band_is_unreachable_only_with_workers_on_other_hosts() {
+        let loopback = SocketAddr::from(([127, 0, 0, 1], 1236));
+        let mut members = members(&[1, 0]);
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+
+        // Everything on one host, e.g. for testing: the loopback address works for everyone.
+        for member in members.values_mut() {
+            member.band_address = loopback;
+        }
+        assert_eq!(unreachable_bands(&members), Vec::<Uuid>::new());
+
+        // The second worker is on another host, so it can't send the first one its band.
+        members.get_mut(&second).unwrap().band_address = SocketAddr::from(([10, 0, 0, 2], 1236));
+        assert_eq!(unreachable_bands(&members), [first]);
+
+        // Without a merge weight, nobody sends the first worker a band.
+        members.get_mut(&first).unwrap().merge_weight = 0;
+        assert_eq!(unreachable_bands(&members), Vec::<Uuid>::new());
     }
 
     #[test]
