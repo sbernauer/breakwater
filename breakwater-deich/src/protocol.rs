@@ -1,10 +1,13 @@
-//! Worker ↔ collector sync protocol.
+//! The deich wire protocol.
 //!
-//! A worker connects to the collector and announces itself with a handshake (magic) plus a
-//! [`WorkerMessage::Hello`] carrying its persistent UUID. The collector replies with a
-//! [`CollectorMessage::Config`] — it owns canvas geometry, frame rate and the timestamp epoch — and
-//! the worker then streams bands of its framebuffer (and periodic statistics) until the connection
-//! drops.
+//! There are two kinds of connections, both opened by a worker:
+//! - The *control* connection to the collector. The worker announces itself with a handshake
+//!   (magic) plus a [`WorkerMessage::Hello`]. The collector replies with a
+//!   [`CollectorMessage::Config`] — it owns canvas geometry, frame rate and the timestamp epoch — and
+//!   then sends the current [`BandMap`] and every later change of it. The worker sends its merged
+//!   band, the rows the collector owns, and periodic statistics, until the connection drops.
+//! - A *band* connection to a worker that owns a band. After the magic and a
+//!   [`WorkerMessage::BandHello`], the sender streams that band of its framebuffer.
 //!
 //! Control messages are serialized with [`postcard`] and length-delimited (a little-endian `u32`
 //! length prefix), so the message set can grow into richer enums over time. A band's pixels (8
@@ -13,7 +16,7 @@
 //! [`Connection`] owns that "marker then raw pixels" contract, so no caller has to remember it.
 
 use std::{
-    io,
+    fmt, io,
     net::SocketAddr,
     ops::Range,
     time::{Duration, Instant},
@@ -24,7 +27,10 @@ use breakwater_parser::{TimeTrackingPixel, get_current_ns_since_unix_epoch, pixe
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
     time::timeout,
 };
 use uuid::Uuid;
@@ -35,7 +41,7 @@ use uuid::Uuid;
 const MAGIC: u32 = 0x6465_6963;
 
 /// Upper bound on a (length-delimited) control message, to reject garbage before allocating.
-/// Most control messages are tiny; the big framebuffer blob is sent raw, outside this path.
+/// Most control messages are tiny; the big band pixels are sent raw, outside this path.
 ///
 /// The largest control message is a worker's statistics snapshot, sent every second. Its per-IP
 /// maps `bytes_for_ip` and `denied_connections_for_ip` are never pruned, so they grow with every
@@ -53,10 +59,11 @@ const MAGIC: u32 = 0x6465_6963;
 /// start over.
 const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
-/// The longest the collector waits for a worker message to arrive in full. Workers send a frame at
-/// least once a second and statistics about once a second, so a longer silence means the connection
-/// is dead (e.g. the worker's host lost power, so no FIN or RST ever arrives). It also bounds the
-/// handshake, so a connection that never says hello is closed instead of holding a socket forever.
+/// The longest a receiver waits for a worker message to arrive in full. On a control connection
+/// workers send statistics about once a second, and on a band connection a band every frame
+/// period, so a longer silence means the connection is dead (e.g. the worker's host lost power, so
+/// no FIN or RST ever arrives). It also bounds the handshake, so a connection that never says hello
+/// is closed instead of holding a socket forever.
 pub const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest a worker waits for the collector's [`CollectorMessage::Config`]. The collector
@@ -65,36 +72,62 @@ pub const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 /// worker then reconnects instead of waiting forever.
 pub const CONFIG_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Pause after a failed accept. When the process is out of file descriptors, the pending connection
+/// stays in the backlog and `accept` fails again at once, so without a pause an accept loop would
+/// spin and flood the log. Workers retry every second anyway.
+pub const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
 /// Messages the collector sends to a worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CollectorMessage {
     /// Reply to the worker's [`WorkerMessage::Hello`]; tells the worker how to configure itself.
     Config(WorkerConfig),
+
+    /// Who merges which rows. Sent right after the config and again whenever it changes.
+    BandMap(BandMap),
 }
 
-/// Messages a worker sends to the collector.
+/// Messages a worker sends, to the collector or to a band owner.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WorkerMessage {
-    /// First message after the handshake: identifies which worker this connection belongs to.
-    Hello { worker_id: Uuid },
+    /// First message on a control connection: identifies the worker and whether it merges a band.
+    Hello(WorkerHello),
+
+    /// First message on a band connection: identifies the sending worker.
+    BandHello { worker_id: Uuid },
 
     /// Marker that the pixels of `rows` follow on the wire, 8 raw bytes each (not part of this
     /// serialized message). The per-pixel write timestamps live in the pixels themselves (absolute,
     /// relative to the shared epoch), so nothing else needs to travel with them.
     ///
     /// `sent_at_ns` is the worker's wall-clock send-start time (ns since the UNIX epoch), used by the
-    /// collector to measure end-to-end latency. It relies on the same worker/collector clock sync the
-    /// per-pixel timestamps already assume.
+    /// receiver to measure end-to-end latency. It relies on the same clock sync between the nodes
+    /// that the per-pixel timestamps already assume.
     Band { sent_at_ns: u64, rows: Rows },
 
     /// A periodic statistics snapshot, already aggregated per IP by the worker (~once per second)
-    /// and cumulative within this connection's session. Self-contained — no raw bytes follow.
+    /// and cumulative within this connection's session. Self-contained — no raw bytes follow. Only
+    /// sent on the control connection.
     Statistics(Box<StatisticsInformationEvent>),
 }
 
+/// What a worker tells the collector about itself on connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerHello {
+    pub worker_id: Uuid,
+
+    /// The worker's share of the canvas rows to merge, relative to the other workers' weights. `0`
+    /// means it merges none.
+    pub merge_weight: u32,
+
+    /// The port the worker accepts other workers' bands on. Other workers connect to it at the IP
+    /// the collector sees the worker's control connection come from. Unused with a merge weight of
+    /// `0`.
+    pub band_port: u16,
+}
+
 /// Configuration the collector hands to each worker. The collector is the single source of truth for
-/// canvas geometry, frame rate and the timestamp epoch; workers configure themselves from it. Extend
-/// this when workers need more, e.g. their offset within a larger canvas.
+/// canvas geometry, frame rate and the timestamp epoch; workers configure themselves from it.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct WorkerConfig {
     pub width: u32,
@@ -102,8 +135,8 @@ pub struct WorkerConfig {
     pub fps: u32,
 
     /// The collector's startup time (ns since the UNIX epoch). Workers use it as the zero point for
-    /// their per-pixel timestamps, so every worker's timestamps are mutually comparable at the
-    /// collector. A 40-bit µs offset from here lasts ~12.7 days of collector uptime.
+    /// their per-pixel timestamps, so every worker's timestamps are mutually comparable. A 40-bit µs
+    /// offset from here lasts ~12.7 days of collector uptime.
     pub epoch_ns_since_unix_epoch: u64,
 }
 
@@ -148,18 +181,90 @@ impl Rows {
         let start = self.first as usize * width;
         start..start + self.count as usize * width
     }
+
+    /// The band's byte offsets in the raw bytes (8 per pixel) of a canvas `width` pixels wide.
+    pub fn bytes(self, width: u32) -> Range<usize> {
+        let pixels = self.pixels(width);
+        let pixel_size = size_of::<TimeTrackingPixel>();
+        pixels.start * pixel_size..pixels.end * pixel_size
+    }
 }
 
-/// The interval between framebuffer pushes (worker side) and renders (collector side) for a given
-/// frame rate. Each node just runs a local timer at this cadence — there is no shared wall-clock
-/// schedule and no cross-node clock coupling; ordering is resolved entirely by the per-pixel
-/// timestamps in the framebuffer.
+/// Who merges which rows of the canvas. The bands are contiguous, don't overlap and cover every row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BandMap {
+    pub bands: Vec<BandAssignment>,
+}
+
+impl BandMap {
+    /// The rows `worker_id` merges, if any.
+    pub fn rows_of(&self, worker_id: Uuid) -> Option<Rows> {
+        self.bands.iter().find_map(|band| match band.owner {
+            BandOwner::Worker {
+                worker_id: owner, ..
+            } if owner == worker_id => Some(band.rows),
+            _ => None,
+        })
+    }
+
+    /// The rows the collector merges itself.
+    pub fn collector_rows(&self) -> impl Iterator<Item = Rows> {
+        self.bands
+            .iter()
+            .filter(|band| band.owner == BandOwner::Collector)
+            .map(|band| band.rows)
+    }
+}
+
+/// Lists the bands as `rows 0..360: worker <id> at <address>`, for logs.
+impl fmt::Display for BandMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, band) in self.bands.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            let end = u64::from(band.rows.first) + u64::from(band.rows.count);
+            write!(f, "rows {}..{end}: ", band.rows.first)?;
+            match band.owner {
+                BandOwner::Collector => f.write_str("collector")?,
+                BandOwner::Worker { worker_id, address } => {
+                    write!(f, "worker {worker_id} at {address}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One band of a [`BandMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BandAssignment {
+    pub rows: Rows,
+    pub owner: BandOwner,
+}
+
+/// Who merges a band.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BandOwner {
+    /// The collector. Workers send it these rows over their control connection.
+    Collector,
+
+    /// A worker. The others send it these rows over a band connection to `address`.
+    Worker {
+        worker_id: Uuid,
+        address: SocketAddr,
+    },
+}
+
+/// The interval between band pushes (worker side) and renders (collector side) for a given frame
+/// rate. Each node just runs a local timer at this cadence — there is no shared wall-clock schedule
+/// and no cross-node clock coupling; ordering is resolved entirely by the per-pixel timestamps.
 pub fn frame_period(fps: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
 }
 
 /// What a worker sent us: either a band (already read off the wire into the caller's buffer) or a
-/// statistics snapshot. The one-shot [`WorkerMessage::Hello`] is consumed at [`accept`] time.
+/// statistics snapshot. The one-shot hellos are consumed at [`accept`] and [`accept_band`] time.
 pub enum WorkerData {
     Band {
         /// Where the band's pixels go in the canvas. They were read into the start of the caller's
@@ -168,28 +273,46 @@ pub enum WorkerData {
         /// Time spent reading the pixels off the wire — the transfer itself, not the idle wait for
         /// the next band that precedes it.
         recv_duration: Duration,
-        /// Worker send-start to collector recv-done latency. Saturates to zero under clock skew (a
-        /// worker clock ahead of the collector's).
+        /// Sender send-start to receiver recv-done latency. Saturates to zero under clock skew (a
+        /// sender clock ahead of the receiver's).
         latency: Duration,
     },
     Statistics(Box<StatisticsInformationEvent>),
 }
 
-/// A length-delimited, postcard-framed connection over some byte stream. It owns the deich wire
-/// format — the magic handshake, control-message framing, and the raw framebuffer-blob contract — so
-/// the worker and collector only ever deal in typed messages.
+/// A length-delimited, postcard-framed connection over some byte stream, or one half of one. It
+/// owns the deich wire format — the magic handshake, control-message framing, and the raw band
+/// pixel contract — so the worker and collector only ever deal in typed messages.
 pub struct Connection<S> {
     stream: S,
 }
 
-impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
+impl<S> Connection<S> {
     pub fn new(stream: S) -> Self {
         Self { stream }
     }
+}
 
+impl Connection<TcpStream> {
+    /// Splits the connection into a half to receive on and a half to send on, so both can be used
+    /// at the same time from different tasks.
+    pub fn into_split(self) -> (Connection<OwnedReadHalf>, Connection<OwnedWriteHalf>) {
+        let (read_half, write_half) = self.stream.into_split();
+        (Connection::new(read_half), Connection::new(write_half))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> Connection<S> {
     /// Collector side: send the worker its config in reply to the hello.
     pub async fn send_config(&mut self, config: WorkerConfig) -> io::Result<()> {
         self.send_message(&CollectorMessage::Config(config)).await
+    }
+
+    /// Collector side: send the worker the current band map.
+    pub async fn send_band_map(&mut self, band_map: &BandMap) -> io::Result<()> {
+        // Cloning a handful of entries is cheap, and it saves a borrowed twin of the message enum.
+        self.send_message(&CollectorMessage::BandMap(band_map.clone()))
+            .await
     }
 
     /// Worker side: push a band — the marker (stamped with `sent_at_ns`) immediately followed by the
@@ -205,7 +328,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         width: u32,
         bytes: &[u8],
     ) -> io::Result<()> {
-        let expected = rows.pixels(width).len() * size_of::<TimeTrackingPixel>();
+        let expected = rows.bytes(width).len();
         if bytes.len() != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -228,11 +351,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             .await
     }
 
-    /// Collector side: read the next band or statistics message. A band's pixels are read here
-    /// straight into the start of `buffer`, so callers never touch the "raw pixels follow the
-    /// marker" contract. `buffer` only grows when a band doesn't fit, so it can be a reused buffer;
-    /// past the band its contents are left as they were. A band outside the canvas of `config`, or a
-    /// second [`WorkerMessage::Hello`] mid-stream, is a protocol error.
+    /// Writes a length-delimited, postcard-encoded control message and flushes it.
+    async fn send_message<M: Serialize>(&mut self, message: &M) -> io::Result<()> {
+        self.write_message(message).await?;
+        self.stream.flush().await
+    }
+
+    /// Writes a length-delimited, postcard-encoded control message *without* flushing (so a band's
+    /// pixels can be appended and the pair flushed as one).
+    async fn write_message<M: Serialize>(&mut self, message: &M) -> io::Result<()> {
+        let bytes = postcard::to_allocvec(message)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "control message too large"))?;
+
+        self.stream.write_u32_le(len).await?;
+        self.stream.write_all(&bytes).await
+    }
+
+    async fn send_magic(&mut self) -> io::Result<()> {
+        self.stream.write_u32_le(MAGIC).await?;
+        self.stream.flush().await
+    }
+}
+
+impl<S: AsyncRead + Unpin> Connection<S> {
+    /// Collector or band owner side: read the next band or statistics message. A band's pixels are
+    /// read here straight into the start of `buffer`, so callers never touch the "raw pixels follow
+    /// the marker" contract. `buffer` only grows when a band doesn't fit, so it can be a reused
+    /// buffer; past the band its contents are left as they were. A band outside the canvas of
+    /// `config`, or a hello mid-stream, is a protocol error.
     ///
     /// Fails with [`io::ErrorKind::TimedOut`] if the message doesn't arrive in full within
     /// [`WORKER_TIMEOUT`]. The connection is unusable after that, as a message may be half read.
@@ -281,29 +429,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 })
             }
             WorkerMessage::Statistics(event) => Ok(WorkerData::Statistics(event)),
-            WorkerMessage::Hello { worker_id } => Err(io::Error::new(
+            WorkerMessage::Hello(_) | WorkerMessage::BandHello { .. } => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unexpected second hello (worker id {worker_id}) mid-stream"),
+                "unexpected hello mid-stream",
             )),
         }
     }
 
-    /// Writes a length-delimited, postcard-encoded control message and flushes it.
-    async fn send_message<M: Serialize>(&mut self, message: &M) -> io::Result<()> {
-        self.write_message(message).await?;
-        self.stream.flush().await
-    }
-
-    /// Writes a length-delimited, postcard-encoded control message *without* flushing (so a
-    /// framebuffer blob can be appended and the pair flushed as one).
-    async fn write_message<M: Serialize>(&mut self, message: &M) -> io::Result<()> {
-        let bytes = postcard::to_allocvec(message)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let len = u32::try_from(bytes.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "control message too large"))?;
-
-        self.stream.write_u32_le(len).await?;
-        self.stream.write_all(&bytes).await
+    /// Worker side: wait for the collector's next band map. The collector only sends one when the
+    /// map changes, so this waits without a timeout.
+    pub async fn recv_band_map(&mut self) -> io::Result<BandMap> {
+        match self.recv_message().await? {
+            CollectorMessage::BandMap(band_map) => Ok(band_map),
+            CollectorMessage::Config(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected second config mid-stream",
+            )),
+        }
     }
 
     /// Reads a length-delimited, postcard-encoded control message.
@@ -322,12 +464,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
-    async fn send_magic(&mut self) -> io::Result<()> {
-        self.stream.write_u32_le(MAGIC).await?;
-        self.stream.flush().await
-    }
-
-    async fn expect_magic(&mut self) -> io::Result<()> {
+    /// Validates the handshake magic and reads the first message.
+    async fn recv_first_message(&mut self) -> io::Result<WorkerMessage> {
         let magic = self.stream.read_u32_le().await?;
         if magic != MAGIC {
             return Err(io::Error::new(
@@ -336,25 +474,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             ));
         }
 
-        Ok(())
-    }
-
-    /// Collector side: validate the handshake magic and read the worker's
-    /// [`WorkerMessage::Hello`], returning its UUID.
-    async fn recv_hello(&mut self) -> io::Result<Uuid> {
-        self.expect_magic().await?;
-
-        match self.recv_message::<WorkerMessage>().await? {
-            WorkerMessage::Hello { worker_id } => Ok(worker_id),
-            WorkerMessage::Band { .. } => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a hello message but got a band",
-            )),
-            WorkerMessage::Statistics(_) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a hello message but got statistics",
-            )),
-        }
+        self.recv_message().await
     }
 }
 
@@ -368,30 +488,49 @@ async fn with_worker_timeout<T>(future: impl Future<Output = io::Result<T>>) -> 
     })?
 }
 
-/// Worker side: connect to the collector, announce ourselves with `worker_id`, and read the config
-/// the collector replies with. Fails with [`io::ErrorKind::TimedOut`] if the config doesn't arrive
+/// The error for a connection whose first message isn't the expected hello.
+fn unexpected_first_message(expected: &str, got: &WorkerMessage) -> io::Error {
+    let got = match got {
+        WorkerMessage::Hello(_) => "a control hello",
+        WorkerMessage::BandHello { .. } => "a band hello",
+        WorkerMessage::Band { .. } => "a band",
+        WorkerMessage::Statistics(_) => "statistics",
+    };
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("expected {expected} but got {got}"),
+    )
+}
+
+/// Worker side: connect to the collector, announce ourselves with `hello`, and read the config the
+/// collector replies with. Fails with [`io::ErrorKind::TimedOut`] if the config doesn't arrive
 /// within [`CONFIG_TIMEOUT`].
 pub async fn connect(
     collector_address: SocketAddr,
-    worker_id: Uuid,
+    hello: WorkerHello,
 ) -> io::Result<(Connection<TcpStream>, WorkerConfig)> {
-    handshake(TcpStream::connect(collector_address).await?, worker_id).await
+    handshake(TcpStream::connect(collector_address).await?, hello).await
 }
 
-/// Worker side of the handshake, the counterpart of [`accept`].
+/// Worker side of the control handshake, the counterpart of [`accept`].
 async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    worker_id: Uuid,
+    hello: WorkerHello,
 ) -> io::Result<(Connection<S>, WorkerConfig)> {
     let mut connection = Connection::new(stream);
     let handshake = async {
         connection.send_magic().await?;
         connection
-            .send_message(&WorkerMessage::Hello { worker_id })
+            .send_message(&WorkerMessage::Hello(hello))
             .await?;
 
-        let CollectorMessage::Config(config) = connection.recv_message().await?;
-        Ok::<_, io::Error>(config)
+        match connection.recv_message().await? {
+            CollectorMessage::Config(config) => Ok(config),
+            CollectorMessage::BandMap(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a config but got a band map",
+            )),
+        }
     };
     let config = timeout(CONFIG_TIMEOUT, handshake).await.map_err(|_| {
         io::Error::new(
@@ -403,16 +542,49 @@ async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
     Ok((connection, config))
 }
 
-/// Collector side: validate the handshake and read the worker's [`WorkerMessage::Hello`], returning
-/// the connection and the worker's UUID so it can be attributed. Fails with
+/// Collector side: validate the handshake and read the worker's [`WorkerHello`]. Fails with
 /// [`io::ErrorKind::TimedOut`] if the handshake doesn't complete within [`WORKER_TIMEOUT`].
 pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-) -> io::Result<(Connection<S>, Uuid)> {
+) -> io::Result<(Connection<S>, WorkerHello)> {
     let mut connection = Connection::new(stream);
-    let worker_id = with_worker_timeout(connection.recv_hello()).await?;
+    match with_worker_timeout(connection.recv_first_message()).await? {
+        WorkerMessage::Hello(hello) => Ok((connection, hello)),
+        other => Err(unexpected_first_message("a control hello", &other)),
+    }
+}
 
-    Ok((connection, worker_id))
+/// Worker side: open a band connection to the owner at `owner_address`, announcing ourselves as
+/// `worker_id`. The owner sends nothing back, so the connection is ready for bands at once.
+pub async fn connect_band(
+    owner_address: SocketAddr,
+    worker_id: Uuid,
+) -> io::Result<Connection<TcpStream>> {
+    band_handshake(TcpStream::connect(owner_address).await?, worker_id).await
+}
+
+/// Sender side of the band handshake, the counterpart of [`accept_band`].
+async fn band_handshake<S: AsyncWrite + Unpin>(
+    stream: S,
+    worker_id: Uuid,
+) -> io::Result<Connection<S>> {
+    let mut connection = Connection::new(stream);
+    connection.send_magic().await?;
+    connection
+        .send_message(&WorkerMessage::BandHello { worker_id })
+        .await?;
+    Ok(connection)
+}
+
+/// Band owner side: validate the handshake and read the sender's [`WorkerMessage::BandHello`],
+/// returning the sender's UUID. Fails with [`io::ErrorKind::TimedOut`] if the handshake doesn't
+/// complete within [`WORKER_TIMEOUT`].
+pub async fn accept_band<S: AsyncRead + Unpin>(stream: S) -> io::Result<(Connection<S>, Uuid)> {
+    let mut connection = Connection::new(stream);
+    match with_worker_timeout(connection.recv_first_message()).await? {
+        WorkerMessage::BandHello { worker_id } => Ok((connection, worker_id)),
+        other => Err(unexpected_first_message("a band hello", &other)),
+    }
 }
 
 #[cfg(test)]
@@ -428,6 +600,117 @@ mod tests {
         fps: 30,
         epoch_ns_since_unix_epoch: 0,
     };
+
+    fn hello() -> WorkerHello {
+        WorkerHello {
+            worker_id: Uuid::new_v4(),
+            merge_weight: 3,
+            band_port: 1236,
+        }
+    }
+
+    /// The control handshake hands the collector the worker's hello and the worker its config, and
+    /// a band map sent afterwards reaches the worker.
+    #[tokio::test]
+    async fn control_handshake_and_band_map() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let sent_hello = hello();
+        let band_map = BandMap {
+            bands: vec![BandAssignment {
+                rows: CONFIG.all_rows(),
+                owner: BandOwner::Worker {
+                    worker_id: sent_hello.worker_id,
+                    address: "[2001:db8::1]:1236".parse().unwrap(),
+                },
+            }],
+        };
+
+        let collector = async {
+            let (mut connection, received_hello) = accept(server).await.unwrap();
+            connection.send_config(CONFIG).await.unwrap();
+            connection.send_band_map(&band_map).await.unwrap();
+            received_hello
+        };
+        let worker = async {
+            let (mut connection, config) = handshake(client, sent_hello).await.unwrap();
+            (config, connection.recv_band_map().await.unwrap())
+        };
+        let (received_hello, (config, received_band_map)) = tokio::join!(collector, worker);
+
+        assert_eq!(received_hello, sent_hello);
+        assert_eq!(config.height, CONFIG.height);
+        assert_eq!(received_band_map, band_map);
+        assert_eq!(
+            received_band_map.rows_of(sent_hello.worker_id),
+            Some(CONFIG.all_rows())
+        );
+        assert_eq!(received_band_map.collector_rows().count(), 0);
+    }
+
+    /// The band handshake hands the owner the sender's id, and bands follow on the same connection.
+    #[tokio::test]
+    async fn band_handshake_then_band() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let sender_id = Uuid::new_v4();
+        let rows = Rows { first: 1, count: 1 };
+
+        let mut sender = band_handshake(client, sender_id).await.unwrap();
+        sender
+            .send_band(0, rows, CONFIG.width, &[0; 16])
+            .await
+            .unwrap();
+
+        let (mut owner, received_id) = accept_band(server).await.unwrap();
+        assert_eq!(received_id, sender_id);
+        let WorkerData::Band { pixels, .. } = owner
+            .recv_worker_data(CONFIG, &mut Vec::new())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a band");
+        };
+        assert_eq!(pixels, rows.pixels(CONFIG.width));
+    }
+
+    /// A band sender that dials the collector's port, or a worker that dials a band port as its
+    /// collector, is turned away instead of being misread.
+    #[tokio::test]
+    async fn hellos_are_not_mixed_up() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        band_handshake(client, Uuid::new_v4()).await.unwrap();
+        let Err(error) = accept(server).await else {
+            panic!("the collector accepted a band hello");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let mut worker = Connection::new(client);
+        worker.send_magic().await.unwrap();
+        worker
+            .send_message(&WorkerMessage::Hello(hello()))
+            .await
+            .unwrap();
+        let Err(error) = accept_band(server).await else {
+            panic!("a band owner accepted a control hello");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rows_map_to_pixels_and_bytes() {
+        let rows = Rows { first: 1, count: 2 };
+        assert_eq!(rows.pixels(3), 3..9);
+        assert_eq!(rows.bytes(3), 24..72);
+        assert_eq!(CONFIG.band_pixels(Rows { first: 1, count: 2 }), Some(2..6));
+        assert_eq!(CONFIG.band_pixels(Rows { first: 2, count: 2 }), None);
+        assert_eq!(
+            CONFIG.band_pixels(Rows {
+                first: u32::MAX,
+                count: 2
+            }),
+            None
+        );
+    }
 
     /// A band push and a statistics snapshot survive the wire round-trip, and the collector reads
     /// each back as the right [`WorkerData`] variant (with the pixel contract handled for it).
@@ -579,7 +862,7 @@ mod tests {
         // Keep the collector end alive: dropping it would close the connection and cause an EOF.
         let (client, _collector) = tokio::io::duplex(1 << 16);
 
-        let Err(error) = handshake(client, Uuid::new_v4()).await else {
+        let Err(error) = handshake(client, hello()).await else {
             panic!("expected a timeout, but received a config");
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);

@@ -35,11 +35,13 @@ impl CliArgs {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Role {
-    /// Run a worker: A Pixelflut server that continuously syncs its framebuffer to the collector.
-    /// Canvas geometry and frame rate are dictated by the collector.
+    /// Run a worker: A Pixelflut server that sends its framebuffer, band by band, to the workers
+    /// merging those bands, and merges a band itself. Canvas geometry, frame rate and the bands are
+    /// dictated by the collector.
     Worker(Box<WorkerCliArgs>),
 
-    /// Run the collector: Gathers and merges the framebuffers of all workers.
+    /// Run the collector: Hands out the bands to merge, gathers the merged bands and displays the
+    /// canvas.
     Collector(Box<CollectorCliArgs>),
 }
 
@@ -48,9 +50,27 @@ pub struct WorkerCliArgs {
     #[clap(flatten)]
     pub network_listener: NetworkListenerCliArgs,
 
-    /// Address of the collector to fetch the config from and stream the framebuffer to.
+    /// Address of the collector to fetch the config and bands from and send the merged band to.
     #[clap(long, default_value = "[::1]:1235")]
     pub collector_address: SocketAddr,
+
+    /// This worker's share of the canvas rows to merge, relative to the other workers' weights.
+    ///
+    /// The worker merges its rows from every worker's framebuffer and sends the result to the
+    /// collector. That costs it about one framebuffer of incoming traffic per frame, e.g. 4 Gbit/s
+    /// at 1920x1080 and 30 fps, plus the CPU to merge it. So give workers with spare network and CPU
+    /// a larger weight. With 0 the worker merges nothing and only sends its framebuffer. If no
+    /// worker has a weight above 0, the collector merges everything itself.
+    #[clap(long, default_value_t = 1)]
+    pub merge_weight: u32,
+
+    /// Address to accept the other workers' bands on, if `--merge-weight` is above 0.
+    ///
+    /// The other workers connect to this port at the IP this worker's connection to the collector
+    /// comes from. So on the collector's host, point `--collector-address` at the address the other
+    /// workers reach the host at, not at localhost.
+    #[clap(long, default_value = "[::]:1236")]
+    pub band_listen_address: SocketAddr,
 
     /// File storing this worker's persistent UUID, created on first run. The UUID identifies the
     /// worker to the collector across restarts, which keeps per-worker stats stable over time.
@@ -90,11 +110,13 @@ pub struct CollectorCliArgs {
     #[clap(long, default_value_t = 1080)]
     pub height: u32,
 
-    /// Frames per second the workers send their framebuffer at, and the collector renders at. Sent
-    /// to every worker as part of its config.
+    /// Frames per second the workers send their bands at, and the collector renders at. Sent to
+    /// every worker as part of its config.
     ///
-    /// Each frame is the full framebuffer with 8 bytes per pixel, e.g. 16.6 MB at 1920x1080, so at
-    /// 30 fps every worker sends about 4 Gbit/s to the collector.
+    /// Every frame, each worker sends its whole framebuffer with 8 bytes per pixel, e.g. 16.6 MB at
+    /// 1920x1080, split into bands to the workers merging them. So at 30 fps every worker sends
+    /// about 4 Gbit/s, and receives about as much with equal merge weights. The collector receives
+    /// about one framebuffer per frame, the merged bands.
     #[clap(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
     pub fps: u32,
 

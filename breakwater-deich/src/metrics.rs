@@ -68,7 +68,7 @@ impl WorkerMetrics {
         Ok(Self {
             frame_send: register_histogram!(frame_timing_opts(
                 "deich_worker_frame_send_seconds",
-                "Wall-clock time to push one framebuffer to the collector (marker + blob + flush)",
+                "Wall-clock time of one push to the collector: merging this worker's band and sending it, plus any rows the collector merges itself",
             ))?,
             frames_lagged: register_int_counter!(
                 "deich_worker_frames_lagged_total",

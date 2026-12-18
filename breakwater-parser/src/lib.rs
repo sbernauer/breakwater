@@ -17,7 +17,7 @@ pub use framebuffer::{
     simple::SimpleFrameBuffer,
     time_tracking::{
         RGB_BITS, RGB_MASK, TIMESTAMP_BITS, TIMESTAMP_MAX, TimeTrackingFrameBuffer,
-        TimeTrackingPixel, get_current_ns_since_unix_epoch, pixels_as_bytes_mut,
+        TimeTrackingPixel, get_current_ns_since_unix_epoch, pixels_as_bytes, pixels_as_bytes_mut,
     },
 };
 pub use memchr::MemchrParser;

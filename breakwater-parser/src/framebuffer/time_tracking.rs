@@ -49,6 +49,13 @@ impl TimeTrackingFrameBuffer {
         // so its bytes are a valid `[u8]` of the same length and lifetime as the shared borrow.
         unsafe { std::slice::from_raw_parts(ptr, len) }
     }
+
+    /// The pixels, row-major. Like [`Self::as_raw_bytes`], this reads memory that writers may be
+    /// mutating concurrently.
+    #[inline(always)]
+    pub fn pixels(&self) -> &[TimeTrackingPixel] {
+        &self.buffer
+    }
 }
 
 impl FrameBuffer for TimeTrackingFrameBuffer {
@@ -136,6 +143,15 @@ pub fn get_current_ns_since_unix_epoch() -> u64 {
     u64::try_from(ns_since_unix_epoch).expect(
         "your system time is >= year 2554. I'm developing this in 2026, I'm very likely dead now. And did no one write a better server to use in all that years?",
     )
+}
+
+/// Return a slice of pixels as their raw bytes (8 per pixel), e.g. to send them over the wire.
+pub fn pixels_as_bytes(pixels: &[TimeTrackingPixel]) -> &[u8] {
+    let len = size_of_val(pixels);
+    let ptr = pixels.as_ptr().cast::<u8>();
+    // SAFETY: `TimeTrackingPixel` is `repr(transparent)` over a `u64`, so its bytes are a valid
+    // `[u8]` of the same length and lifetime as the shared borrow.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
 }
 
 /// Return a mutable slice of pixels as their raw bytes (8 per pixel), e.g. to read a frame straight
