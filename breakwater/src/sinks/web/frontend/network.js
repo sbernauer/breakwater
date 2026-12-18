@@ -25,8 +25,10 @@ const MAX_VIEWERS = 20;
 // whether the network, the sender or the receiver is the bottleneck.
 const LOAD = { warning: 0.6, critical: 0.85 };
 // Whether bands arrive in time: less than this share of the frame rate arriving, or a latency of
-// this many frame periods, is a warning (critical).
-const DELIVERY = { warning: { fps: 0.95, periods: 1 }, critical: { fps: 0.5, periods: 2 } };
+// this many frame periods, is a warning (critical). A sender skips a band now and then, when its
+// last send took longer than a frame period, and the next band brings its pixels. On a loaded rack
+// that's a few bands a second, so the warning leaves room for it.
+const DELIVERY = { warning: { fps: 0.9, periods: 1 }, critical: { fps: 0.5, periods: 2 } };
 // A worker should have a band connection to every other worker that merges rows. Without one for
 // this long (ns), e.g. as the merging worker's band port can't be reached, that's critical.
 const MISSING_AFTER_NS = 3e9;
@@ -71,7 +73,7 @@ const LOAD_LABEL = {
   unknown: "measuring",
 };
 const DELIVERY_LABEL = {
-  ok: "all bands in time",
+  ok: "nearly all bands in time",
   warning: "some bands missing or late",
   critical: "most bands missing or very late",
   unknown: "measuring",
@@ -361,6 +363,28 @@ function deliveryStatus(rates, targetFps) {
   return below(DELIVERY.warning) ? "warning" : "ok";
 }
 
+// The rates of the `links` into one band, per link on average: the frame rate, and the latency
+// weighted by how many bands each link brings. `null` until any is measured.
+function averageRates(links) {
+  const rates = links.map((link) => link.rates).filter(Boolean);
+  if (rates.length === 0) {
+    return null;
+  }
+  const timed = rates.filter((r) => r.latencyNs !== null);
+  return {
+    fps: sum(rates, (r) => r.fps) / rates.length,
+    latencyNs: timed.length ? sum(timed, (r) => r.latencyNs * r.fps) / sum(timed, (r) => r.fps) : null,
+  };
+}
+
+// How the bands of all `incoming` links together arrive, see `averageRates`. The worst link would
+// flag the band whenever any of its senders skips a few bands, so only a link without a connection
+// or rates yet counts on its own. The links show which sender is slow.
+function bandDelivery(incoming, rates, targetFps) {
+  const unmeasured = incoming.filter((link) => !link.rates).map((link) => link.delivery);
+  return worstStatus(rates ? [...unmeasured, deliveryStatus(rates, targetFps)] : unmeasured);
+}
+
 // The clients of all workers, with their traffic and connections per worker, loudest first, see
 // `stickyOrder`.
 function collectClients(workers) {
@@ -487,11 +511,13 @@ function buildModel(width, height) {
     // A band sits next to the worker merging it, which merges its own pixels in memory.
     if (worker.band) {
       const incoming = latest.links.filter((link) => link.to === worker.id);
+      const incomingRates = averageRates(incoming);
       const band = {
         worker,
         incoming,
         bitsPerSecond: sum(incoming, (link) => link.rates?.bitsPerSecond ?? 0),
-        delivery: worstStatus(incoming.map((link) => link.delivery)),
+        incomingRates,
+        delivery: bandDelivery(incoming, incomingRates, latest.fps),
       };
       const by = y + (workerH - BAND_H) / 2;
       model.nodes.push({ key: `b:${worker.id}`, kind: "band", data: band, x: columns.bands.x, y: by, w: columns.bands.w, h: BAND_H });
@@ -1142,12 +1168,12 @@ function fillTooltip() {
     rows.push([fmtDuration(out.latencyNs), "highest average band latency"]);
     rows.push([fmtUptime((latest.timestamp - w.connected_since_ns) / 1e9), "connected"]);
   } else if (node?.kind === "band") {
-    const { worker, incoming, bitsPerSecond, delivery } = node.data;
+    const { worker, incoming, bitsPerSecond, incomingRates, delivery } = node.data;
     const { rates } = worker;
     const connected = incoming.filter((link) => link.connected).length;
     title = `Band of ${rowsText(worker.band)}`;
     if (incoming.length > 0) {
-      rows.push([DELIVERY_LABEL[delivery], "from the other workers"]);
+      rows.push([DELIVERY_LABEL[delivery], "from the other workers, together"]);
     }
     rows.push([hostOf(worker.address), `merges it, merge weight ${worker.merge_weight}`]);
     if (resolution) {
@@ -1155,6 +1181,12 @@ function fillTooltip() {
     }
     const others = `${incoming.length} other ${incoming.length === 1 ? "worker" : "workers"}`;
     rows.push([fmtBits(bitsPerSecond), connected === incoming.length ? `from the ${others}` : `from ${connected} of the ${others}`]);
+    if (incomingRates) {
+      rows.push([`${incomingRates.fps.toFixed(1)} fps`, `of ${latest.fps} fps arriving from each, on average`]);
+      if (incomingRates.latencyNs !== null) {
+        rows.push([fmtDuration(incomingRates.latencyNs), "average latency from them"]);
+      }
+    }
     rows.push([rates ? fmtBits(rates.bitsPerSecond) : "–", "merged, to the collector"]);
     rows.push(...deliveryRows(rates, "the collector"));
   } else if (node?.kind === "collector") {
