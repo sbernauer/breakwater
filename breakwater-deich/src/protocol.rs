@@ -3,18 +3,19 @@
 //! A worker connects to the collector and announces itself with a handshake (magic) plus a
 //! [`WorkerMessage::Hello`] carrying its persistent UUID. The collector replies with a
 //! [`CollectorMessage::Config`] — it owns canvas geometry, frame rate and the timestamp epoch — and
-//! the worker then streams full framebuffers (and periodic statistics) until the connection drops.
+//! the worker then streams bands of its framebuffer (and periodic statistics) until the connection
+//! drops.
 //!
 //! Control messages are serialized with [`postcard`] and length-delimited (a little-endian `u32`
-//! length prefix), so the message set can grow into richer enums over time. A framebuffer blob (8
-//! bytes per pixel, so 16.6 MB at 1920×1080) is deliberately *not* serialized: a
-//! [`WorkerMessage::Framebuffer`] marker is immediately followed on the wire by
-//! [`WorkerConfig::frame_size_bytes`] raw bytes. [`Connection`] owns that "marker then raw blob"
-//! contract, so no caller has to remember it.
+//! length prefix), so the message set can grow into richer enums over time. A band's pixels (8
+//! bytes per pixel, so 16.6 MB for a whole 1920×1080 canvas) are deliberately *not* serialized: a
+//! [`WorkerMessage::Band`] marker is immediately followed on the wire by the band's raw pixels.
+//! [`Connection`] owns that "marker then raw pixels" contract, so no caller has to remember it.
 
 use std::{
     io,
     net::SocketAddr,
+    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -77,14 +78,14 @@ pub enum WorkerMessage {
     /// First message after the handshake: identifies which worker this connection belongs to.
     Hello { worker_id: Uuid },
 
-    /// Marker that a full framebuffer follows on the wire as [`WorkerConfig::frame_size_bytes`] raw
-    /// bytes (not part of this serialized message). The per-pixel write timestamps live in the blob
-    /// itself (absolute, relative to the shared epoch), so nothing else needs to travel with it.
+    /// Marker that the pixels of `rows` follow on the wire, 8 raw bytes each (not part of this
+    /// serialized message). The per-pixel write timestamps live in the pixels themselves (absolute,
+    /// relative to the shared epoch), so nothing else needs to travel with them.
     ///
     /// `sent_at_ns` is the worker's wall-clock send-start time (ns since the UNIX epoch), used by the
     /// collector to measure end-to-end latency. It relies on the same worker/collector clock sync the
     /// per-pixel timestamps already assume.
-    Framebuffer { sent_at_ns: u64 },
+    Band { sent_at_ns: u64, rows: Rows },
 
     /// A periodic statistics snapshot, already aggregated per IP by the worker (~once per second)
     /// and cumulative within this connection's session. Self-contained — no raw bytes follow.
@@ -116,6 +117,37 @@ impl WorkerConfig {
     pub fn frame_size_bytes(&self) -> usize {
         self.pixel_count() * size_of::<TimeTrackingPixel>()
     }
+
+    /// Every row of the canvas, as one band.
+    pub fn all_rows(&self) -> Rows {
+        Rows {
+            first: 0,
+            count: self.height,
+        }
+    }
+
+    /// The pixel indices of `rows` in the canvas, or `None` if they reach past its last row.
+    pub fn band_pixels(&self, rows: Rows) -> Option<Range<usize>> {
+        let end = rows.first.checked_add(rows.count)?;
+        (end <= self.height).then(|| rows.pixels(self.width))
+    }
+}
+
+/// A band of whole canvas rows: `count` rows starting at row `first`. The framebuffer is row-major,
+/// so a band is one contiguous run of pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rows {
+    pub first: u32,
+    pub count: u32,
+}
+
+impl Rows {
+    /// The band's pixel indices in a canvas `width` pixels wide.
+    pub fn pixels(self, width: u32) -> Range<usize> {
+        let width = width as usize;
+        let start = self.first as usize * width;
+        start..start + self.count as usize * width
+    }
 }
 
 /// The interval between framebuffer pushes (worker side) and renders (collector side) for a given
@@ -126,13 +158,15 @@ pub fn frame_period(fps: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
 }
 
-/// What a worker sent us: either a full framebuffer (already read off the wire into the caller's
-/// buffer) or a statistics snapshot. The one-shot [`WorkerMessage::Hello`] is consumed at
-/// [`accept`] time.
+/// What a worker sent us: either a band (already read off the wire into the caller's buffer) or a
+/// statistics snapshot. The one-shot [`WorkerMessage::Hello`] is consumed at [`accept`] time.
 pub enum WorkerData {
-    Framebuffer {
-        /// Time spent reading the blob off the wire — the transfer itself, not the idle wait for the
-        /// next frame that precedes it.
+    Band {
+        /// Where the band's pixels go in the canvas. They were read into the start of the caller's
+        /// buffer, so they are `buffer[..pixels.len()]`.
+        pixels: Range<usize>,
+        /// Time spent reading the pixels off the wire — the transfer itself, not the idle wait for
+        /// the next band that precedes it.
         recv_duration: Duration,
         /// Worker send-start to collector recv-done latency. Saturates to zero under clock skew (a
         /// worker clock ahead of the collector's).
@@ -158,11 +192,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.send_message(&CollectorMessage::Config(config)).await
     }
 
-    /// Worker side: push a full framebuffer — the marker (stamped with `sent_at_ns`) immediately
-    /// followed by its raw bytes, flushed together so a statistics message can never slip between the
-    /// two.
-    pub async fn send_framebuffer(&mut self, sent_at_ns: u64, bytes: &[u8]) -> io::Result<()> {
-        self.write_message(&WorkerMessage::Framebuffer { sent_at_ns })
+    /// Worker side: push a band — the marker (stamped with `sent_at_ns`) immediately followed by the
+    /// band's raw pixels, flushed together so a statistics message can never slip between the two.
+    ///
+    /// `bytes` must be exactly the pixels of `rows` in a canvas `width` pixels wide. Otherwise this
+    /// fails with [`io::ErrorKind::InvalidInput`] before sending anything, as the receiver would
+    /// read past or short of the band and lose its place in the stream.
+    pub async fn send_band(
+        &mut self,
+        sent_at_ns: u64,
+        rows: Rows,
+        width: u32,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let expected = rows.pixels(width).len() * size_of::<TimeTrackingPixel>();
+        if bytes.len() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "band {rows:?} is {expected} bytes wide in a {width} pixel wide canvas, but got {} bytes",
+                    bytes.len()
+                ),
+            ));
+        }
+
+        self.write_message(&WorkerMessage::Band { sent_at_ns, rows })
             .await?;
         self.stream.write_all(bytes).await?;
         self.stream.flush().await
@@ -174,36 +228,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
             .await
     }
 
-    /// Collector side: read the next framebuffer or statistics message. For a framebuffer the raw
-    /// blob is read here straight into `frame`, which must be one pixel per canvas pixel, so
-    /// callers never touch the "raw bytes follow the marker" contract. Every byte of `frame` is
-    /// overwritten, so it can be a reused buffer. A second [`WorkerMessage::Hello`] mid-stream is a
-    /// protocol error.
+    /// Collector side: read the next band or statistics message. A band's pixels are read here
+    /// straight into the start of `buffer`, so callers never touch the "raw pixels follow the
+    /// marker" contract. `buffer` only grows when a band doesn't fit, so it can be a reused buffer;
+    /// past the band its contents are left as they were. A band outside the canvas of `config`, or a
+    /// second [`WorkerMessage::Hello`] mid-stream, is a protocol error.
     ///
     /// Fails with [`io::ErrorKind::TimedOut`] if the message doesn't arrive in full within
     /// [`WORKER_TIMEOUT`]. The connection is unusable after that, as a message may be half read.
     pub async fn recv_worker_data(
         &mut self,
-        frame: &mut [TimeTrackingPixel],
+        config: WorkerConfig,
+        buffer: &mut Vec<TimeTrackingPixel>,
     ) -> io::Result<WorkerData> {
-        with_worker_timeout(self.recv_worker_data_untimed(frame)).await
+        with_worker_timeout(self.recv_worker_data_untimed(config, buffer)).await
     }
 
     async fn recv_worker_data_untimed(
         &mut self,
-        frame: &mut [TimeTrackingPixel],
+        config: WorkerConfig,
+        buffer: &mut Vec<TimeTrackingPixel>,
     ) -> io::Result<WorkerData> {
         match self.recv_message::<WorkerMessage>().await? {
-            WorkerMessage::Framebuffer { sent_at_ns } => {
-                // Time only the blob read (the transfer), not the idle wait that `recv_message`
-                // above spent blocking for the next frame.
+            WorkerMessage::Band { sent_at_ns, rows } => {
+                let pixels = config.band_pixels(rows).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "band {rows:?} reaches past the {} rows of the canvas",
+                            config.height
+                        ),
+                    )
+                })?;
+                if buffer.len() < pixels.len() {
+                    buffer.resize(pixels.len(), TimeTrackingPixel::default());
+                }
+
+                // Time only the pixel read (the transfer), not the idle wait that `recv_message`
+                // above spent blocking for the next band.
                 let started = Instant::now();
-                self.stream.read_exact(pixels_as_bytes_mut(frame)).await?;
+                self.stream
+                    .read_exact(pixels_as_bytes_mut(&mut buffer[..pixels.len()]))
+                    .await?;
                 let recv_duration = started.elapsed();
                 let latency = Duration::from_nanos(
                     get_current_ns_since_unix_epoch().saturating_sub(sent_at_ns),
                 );
-                Ok(WorkerData::Framebuffer {
+                Ok(WorkerData::Band {
+                    pixels,
                     recv_duration,
                     latency,
                 })
@@ -274,9 +346,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
 
         match self.recv_message::<WorkerMessage>().await? {
             WorkerMessage::Hello { worker_id } => Ok(worker_id),
-            WorkerMessage::Framebuffer { .. } => Err(io::Error::new(
+            WorkerMessage::Band { .. } => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "expected a hello message but got a framebuffer",
+                "expected a hello message but got a band",
             )),
             WorkerMessage::Statistics(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -349,21 +421,30 @@ mod tests {
 
     use super::*;
 
-    /// A framebuffer push and a statistics snapshot survive the wire round-trip, and the collector
-    /// reads each back as the right [`WorkerData`] variant (with the blob contract handled for it).
+    /// A 2x3 canvas, so a band can sit in the middle of it.
+    const CONFIG: WorkerConfig = WorkerConfig {
+        width: 2,
+        height: 3,
+        fps: 30,
+        epoch_ns_since_unix_epoch: 0,
+    };
+
+    /// A band push and a statistics snapshot survive the wire round-trip, and the collector reads
+    /// each back as the right [`WorkerData`] variant (with the pixel contract handled for it).
     #[tokio::test]
-    async fn framebuffer_and_statistics_round_trip() {
+    async fn band_and_statistics_round_trip() {
         let (client, server) = tokio::io::duplex(1 << 16);
         let mut worker = Connection::new(client);
         let mut collector = Connection::new(server);
 
-        // A 2x1 framebuffer with one pixel set, so we have a real blob to compare.
-        let fb = TimeTrackingFrameBuffer::new(2, 1, 0);
-        fb.set(0, 0, 0x00_00ff, 42);
+        // The middle row has one pixel set, so we have real pixels to compare.
+        let fb = TimeTrackingFrameBuffer::new(2, 3, 0);
+        fb.set(0, 1, 0x00_00ff, 42);
+        let rows = Rows { first: 1, count: 1 };
 
         let sent_at_ns = get_current_ns_since_unix_epoch();
         worker
-            .send_framebuffer(sent_at_ns, fb.as_raw_bytes())
+            .send_band(sent_at_ns, rows, CONFIG.width, &fb.as_raw_bytes()[16..32])
             .await
             .unwrap();
         worker
@@ -374,22 +455,94 @@ mod tests {
             .await
             .unwrap();
 
-        // Garbage in the reused receive buffer must be overwritten completely.
-        let mut frame = vec![TimeTrackingPixel::new(0xff_ffff, 7); 2];
-        match collector.recv_worker_data(&mut frame).await.unwrap() {
-            WorkerData::Framebuffer { .. } => {
-                assert_eq!(frame[0].rgb(), 0x00_00ff);
-                assert_eq!(frame[0].timestamp(), 42);
-                assert_eq!(frame[1].rgb(), 0);
-                assert_eq!(frame[1].timestamp(), 0);
+        // The band goes to the start of the reused buffer, and only its pixels are overwritten.
+        let mut buffer = vec![TimeTrackingPixel::new(0xff_ffff, 7); 3];
+        match collector
+            .recv_worker_data(CONFIG, &mut buffer)
+            .await
+            .unwrap()
+        {
+            WorkerData::Band { pixels, .. } => {
+                assert_eq!(pixels, 2..4);
+                assert_eq!(buffer[0].rgb(), 0x00_00ff);
+                assert_eq!(buffer[0].timestamp(), 42);
+                assert_eq!(buffer[1].rgb(), 0);
+                assert_eq!(buffer[1].timestamp(), 0);
+                assert_eq!(buffer[2].timestamp(), 7);
             }
-            WorkerData::Statistics(_) => panic!("expected a framebuffer first"),
+            WorkerData::Statistics(_) => panic!("expected a band first"),
         }
 
-        match collector.recv_worker_data(&mut frame).await.unwrap() {
+        match collector
+            .recv_worker_data(CONFIG, &mut buffer)
+            .await
+            .unwrap()
+        {
             WorkerData::Statistics(event) => assert_eq!(event.bytes, 1234),
-            WorkerData::Framebuffer { .. } => panic!("expected statistics second"),
+            WorkerData::Band { .. } => panic!("expected statistics second"),
         }
+    }
+
+    /// A band bigger than the reused buffer grows it instead of failing.
+    #[tokio::test]
+    async fn band_grows_a_small_buffer() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let mut worker = Connection::new(client);
+        let mut collector = Connection::new(server);
+
+        let fb = TimeTrackingFrameBuffer::new(2, 3, 0);
+        fb.set(1, 2, 0x00_00ff, 42);
+        worker
+            .send_band(0, CONFIG.all_rows(), CONFIG.width, fb.as_raw_bytes())
+            .await
+            .unwrap();
+
+        let mut buffer = Vec::new();
+        let WorkerData::Band { pixels, .. } = collector
+            .recv_worker_data(CONFIG, &mut buffer)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a band");
+        };
+        assert_eq!(pixels, 0..6);
+        assert_eq!(buffer.len(), 6);
+        assert_eq!(buffer[5].rgb(), 0x00_00ff);
+    }
+
+    /// A band reaching past the canvas is rejected instead of being written out of bounds.
+    #[tokio::test]
+    async fn band_outside_the_canvas_is_rejected() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let mut worker = Connection::new(client);
+        let mut collector = Connection::new(server);
+
+        // Valid for a taller canvas, so the sender's own size check passes.
+        let rows = Rows { first: 2, count: 2 };
+        worker
+            .send_band(0, rows, CONFIG.width, &[0; 32])
+            .await
+            .unwrap();
+
+        let Err(error) = collector.recv_worker_data(CONFIG, &mut Vec::new()).await else {
+            panic!("expected the band to be rejected");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// Sending bytes that don't match the band is refused.
+    #[tokio::test]
+    async fn band_with_wrong_size_is_refused() {
+        let (client, _server) = tokio::io::duplex(1 << 16);
+        let mut worker = Connection::new(client);
+
+        let Err(error) = worker
+            .send_band(0, Rows { first: 0, count: 1 }, CONFIG.width, &[0; 8])
+            .await
+        else {
+            panic!("expected the size mismatch to be refused");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     /// A worker that goes silent without closing its connection is given up on after
@@ -400,8 +553,7 @@ mod tests {
         let (_worker, server) = tokio::io::duplex(1 << 16);
         let mut collector = Connection::new(server);
 
-        let mut frame = vec![TimeTrackingPixel::default(); 2];
-        let Err(error) = collector.recv_worker_data(&mut frame).await else {
+        let Err(error) = collector.recv_worker_data(CONFIG, &mut Vec::new()).await else {
             panic!("expected a timeout, but received data");
         };
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);

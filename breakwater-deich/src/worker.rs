@@ -150,7 +150,7 @@ async fn run_session(
     tokio::select! {
         result = server.start() => result.context("pixelflut server stopped")?,
         result = statistics.run() => result.context("statistics aggregator stopped")?,
-        result = push_frames(&mut connection, &fb, config.fps, statistics_information_tx.subscribe(), metrics) => {
+        result = push_frames(&mut connection, &fb, config, statistics_information_tx.subscribe(), metrics) => {
             result.context("framebuffer and statistics sync to the collector stopped")?;
         }
     }
@@ -158,21 +158,22 @@ async fn run_session(
     Ok(())
 }
 
-/// Streams the framebuffer and periodic statistics to the collector over the one connection, until
-/// it fails. Frames go out on a local timer at the configured rate; per-pixel timestamps are
-/// absolute (set by the framebuffer at write time), so nothing needs re-basing and the collector
-/// resolves ordering itself. Statistics snapshots (~once per second) are forwarded as they arrive.
+/// Streams the framebuffer, as one band of all rows, and periodic statistics to the collector over
+/// the one connection, until it fails. Bands go out on a local timer at the configured rate;
+/// per-pixel timestamps are absolute (set by the framebuffer at write time), so nothing needs
+/// re-basing and the collector resolves ordering itself. Statistics snapshots (~once per second)
+/// are forwarded as they arrive.
 ///
 /// Both message kinds share this one task, so their writes can never interleave — a statistics
-/// message can't slip between a framebuffer's marker and its raw blob.
+/// message can't slip between a band's marker and its raw pixels.
 async fn push_frames(
     connection: &mut Connection<TcpStream>,
     fb: &TimeTrackingFrameBuffer,
-    fps: u32,
+    config: WorkerConfig,
     mut statistics_rx: broadcast::Receiver<StatisticsInformationEvent>,
     metrics: &WorkerMetrics,
 ) -> io::Result<()> {
-    let period = frame_period(fps);
+    let period = frame_period(config.fps);
     let mut ticker = interval(period);
     // If a push runs long (slow network), don't burst to catch up — just space the next one a full
     // period out. The collector only cares about the latest frame anyway.
@@ -183,7 +184,9 @@ async fn push_frames(
             _ = ticker.tick() => {
                 let sent_at_ns = get_current_ns_since_unix_epoch();
                 let started = Instant::now();
-                connection.send_framebuffer(sent_at_ns, fb.as_raw_bytes()).await?;
+                connection
+                    .send_band(sent_at_ns, config.all_rows(), config.width, fb.as_raw_bytes())
+                    .await?;
                 let elapsed = started.elapsed();
 
                 metrics.observe_send(elapsed);

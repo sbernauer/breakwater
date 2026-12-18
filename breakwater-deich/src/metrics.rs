@@ -111,7 +111,7 @@ impl CollectorMetrics {
             frame_recv: register_histogram_vec!(
                 frame_timing_opts(
                     "deich_collector_frame_recv_seconds",
-                    "Time to read one framebuffer body off the wire, per worker",
+                    "Time to read one band's pixels off the wire, per worker",
                 ),
                 &["worker"],
             )?,
@@ -124,16 +124,16 @@ impl CollectorMetrics {
             )?,
             ingress_bytes: register_int_counter!(
                 "deich_collector_ingress_bytes_total",
-                "Total framebuffer bytes received from all workers",
+                "Total band bytes received from all workers",
             )?,
         })
     }
 
-    /// Returns a recorder with this worker's per-label histogram handles cached, so the per-frame hot
+    /// Returns a recorder with this worker's per-label histogram handles cached, so the per-band hot
     /// path avoids a label-map lookup.
-    pub fn recorder(&self, worker_id: Uuid) -> FrameRecorder {
+    pub fn recorder(&self, worker_id: Uuid) -> BandRecorder {
         let label = worker_id.to_string();
-        FrameRecorder {
+        BandRecorder {
             recv: self.frame_recv.with_label_values(&[&label]),
             latency: self.frame_latency.with_label_values(&[&label]),
             ingress_bytes: self.ingress_bytes.clone(),
@@ -156,14 +156,14 @@ impl CollectorMetrics {
 }
 
 /// Per-connection recorder holding one worker's cached metric handles.
-pub struct FrameRecorder {
+pub struct BandRecorder {
     recv: Histogram,
     latency: Histogram,
     ingress_bytes: IntCounter,
 }
 
-impl FrameRecorder {
-    pub fn observe_frame(&self, recv: Duration, latency: Duration, bytes: u64) {
+impl BandRecorder {
+    pub fn observe_band(&self, recv: Duration, latency: Duration, bytes: u64) {
         self.recv.observe(recv.as_secs_f64());
         self.latency.observe(latency.as_secs_f64());
         self.ingress_bytes.inc_by(bytes);

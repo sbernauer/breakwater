@@ -1,11 +1,12 @@
-//! The collector role: accepts worker connections, keeps each worker's newest framebuffer, and on a
-//! fixed render cadence merges the new ones into a long-term [`Canvas`] that the sinks display.
+//! The collector role: accepts worker connections, keeps each worker's newest band, and on a fixed
+//! render cadence merges the new ones into a long-term [`Canvas`] that the sinks display.
 //!
 //! There is no frame numbering, window or shared schedule. Because the canvas merges by absolute
-//! per-pixel timestamp (last-write-wins) and each worker sends a *full* framebuffer that supersedes
-//! its earlier ones, the collector can simply keep only the newest frame per worker and fold it in
-//! once on the next render tick — order and arrival timing don't matter. See [`Canvas`] for the
-//! correctness argument and its one exception, writes with the same timestamp.
+//! per-pixel timestamp (last-write-wins) and a worker sends the same rows in every band, a newer
+//! band supersedes the worker's earlier ones. So the collector can simply keep only the newest band
+//! per worker and fold it in once on the next render tick — order and arrival timing don't matter.
+//! See [`Canvas`] for the correctness argument and its one exception, writes with the same
+//! timestamp.
 
 pub mod canvas;
 pub mod stats;
@@ -14,6 +15,7 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
+    ops::Range,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -47,22 +49,36 @@ use crate::{
 /// would spin and flood the log. Workers retry every second anyway.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 
-/// A worker's newest full framebuffer that the render loop hasn't merged yet (`None` if there is
-/// none).
-type UnmergedFrame = Option<Vec<TimeTrackingPixel>>;
+/// A band a worker sent, received into the start of a pooled buffer.
+struct ReceivedBand {
+    /// Where the band's pixels go in the canvas.
+    pixels: Range<usize>,
+    /// Holds the band's pixels in `buffer[..pixels.len()]`. Anything past them is left over from an
+    /// earlier band.
+    buffer: Vec<TimeTrackingPixel>,
+}
+
+impl ReceivedBand {
+    fn pixels(&self) -> &[TimeTrackingPixel] {
+        &self.buffer[..self.pixels.len()]
+    }
+}
+
+/// A worker's newest band that the render loop hasn't merged yet (`None` if there is none).
+type UnmergedBand = Option<ReceivedBand>;
 
 /// The connected workers, keyed by UUID. A duplicate UUID is refused at connect time, so each entry
 /// maps to exactly one live connection. A connection that goes silent is dropped after
 /// [`protocol::WORKER_TIMEOUT`], which frees its UUID. Read by the render loop every tick and
-/// written by the worker connections on (dis)connect and per frame — a `std` (sync) `Mutex` because
+/// written by the worker connections on (dis)connect and per band — a `std` (sync) `Mutex` because
 /// every critical section is a short map op that never crosses an `.await`.
-type Workers = Arc<Mutex<HashMap<Uuid, UnmergedFrame>>>;
+type Workers = Arc<Mutex<HashMap<Uuid, UnmergedBand>>>;
 
-/// Frame buffers the render loop has merged, for the worker connections to receive their next frame
-/// into, so a frame costs no allocation. A buffer is only allocated while the pool is empty, so the
-/// pool never holds more buffers than were in use at the peak: about three per worker (one being
+/// Buffers of bands the render loop has merged, for the worker connections to receive their next
+/// band into, so a band costs no allocation. A buffer is only allocated while the pool is empty, so
+/// the pool never holds more buffers than were in use at the peak: about three per worker (one being
 /// received, one waiting to be merged and one being merged).
-type FramePool = Arc<Mutex<Vec<Vec<TimeTrackingPixel>>>>;
+type BufferPool = Arc<Mutex<Vec<Vec<TimeTrackingPixel>>>>;
 
 /// Collector-wide statistics, shared between the worker-connection tasks (which feed it) and
 /// [`publish_statistics`] (which reads it).
@@ -90,7 +106,7 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     );
 
     let workers: Workers = Arc::new(Mutex::new(HashMap::new()));
-    let frame_pool = FramePool::default();
+    let buffer_pool = BufferPool::default();
 
     // Persistent per-IP statistics: seed the grand totals from the save file (if any) so the "big
     // numbers" survive restarts; the live per-worker view is rebuilt as workers (re)connect.
@@ -136,12 +152,12 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
         workers.clone(),
         statistics.clone(),
         metrics.clone(),
-        frame_pool.clone(),
+        buffer_pool.clone(),
         config,
     ));
     let render_task = tokio::spawn(render_loop(
         workers.clone(),
-        frame_pool,
+        buffer_pool,
         render_fb.clone(),
         config,
     ));
@@ -200,7 +216,7 @@ async fn accept_workers(
     workers: Workers,
     statistics: SharedStatistics,
     metrics: Arc<CollectorMetrics>,
-    frame_pool: FramePool,
+    buffer_pool: BufferPool,
     config: WorkerConfig,
 ) {
     let mut connections = JoinSet::new();
@@ -221,7 +237,7 @@ async fn accept_workers(
         let workers = workers.clone();
         let statistics = statistics.clone();
         let metrics = metrics.clone();
-        let frame_pool = frame_pool.clone();
+        let buffer_pool = buffer_pool.clone();
         connections.spawn(async move {
             let result = handle_worker(
                 stream,
@@ -230,7 +246,7 @@ async fn accept_workers(
                 &workers,
                 &statistics,
                 &metrics,
-                &frame_pool,
+                &buffer_pool,
             )
             .await;
             match result {
@@ -254,7 +270,7 @@ async fn handle_worker(
     workers: &Workers,
     statistics: &SharedStatistics,
     metrics: &CollectorMetrics,
-    frame_pool: &FramePool,
+    buffer_pool: &BufferPool,
 ) -> io::Result<()> {
     let (mut connection, worker_id) = protocol::accept(stream).await?;
 
@@ -275,7 +291,7 @@ async fn handle_worker(
         workers,
         statistics,
         metrics,
-        frame_pool,
+        buffer_pool,
     )
     .await;
 
@@ -292,8 +308,8 @@ async fn handle_worker(
     result
 }
 
-/// Sends the worker its config, then reads its messages forever: handing each framebuffer to the
-/// render loop and recording each statistics snapshot, until the connection drops.
+/// Sends the worker its config, then reads its messages forever: handing each band to the render
+/// loop and recording each statistics snapshot, until the connection drops.
 async fn serve_worker(
     connection: &mut Connection<TcpStream>,
     worker_id: Uuid,
@@ -301,31 +317,31 @@ async fn serve_worker(
     workers: &Workers,
     statistics: &SharedStatistics,
     metrics: &CollectorMetrics,
-    frame_pool: &FramePool,
+    buffer_pool: &BufferPool,
 ) -> io::Result<()> {
     connection.send_config(config).await?;
-    let pixel_count = config.pixel_count();
-    let frame_size_bytes = config.frame_size_bytes() as u64;
-    // Cache this worker's metric handles once, so the per-frame path skips the label lookup.
+    // Cache this worker's metric handles once, so the per-band path skips the label lookup.
     let recorder = metrics.recorder(worker_id);
-    let mut frame = take_frame_buffer(frame_pool, pixel_count);
+    let mut buffer = take_buffer(buffer_pool);
 
     loop {
-        match connection.recv_worker_data(&mut frame).await? {
-            WorkerData::Framebuffer {
+        match connection.recv_worker_data(config, &mut buffer).await? {
+            WorkerData::Band {
+                pixels,
                 recv_duration,
                 latency,
             } => {
-                recorder.observe_frame(recv_duration, latency, frame_size_bytes);
-                // Hand the frame to the render loop. A full frame supersedes the worker's earlier
+                let bytes = pixels.len() * size_of::<TimeTrackingPixel>();
+                recorder.observe_band(recv_duration, latency, bytes as u64);
+                // Hand the band to the render loop. A newer band supersedes the worker's earlier
                 // ones, so if the render loop hasn't merged the previous one yet, it's dropped and
-                // we receive the next frame into its buffer.
+                // we receive the next band into its buffer.
                 let superseded = workers
                     .lock()
                     .expect("workers lock poisoned")
                     .get_mut(&worker_id)
-                    .and_then(|slot| slot.replace(frame));
-                frame = superseded.unwrap_or_else(|| take_frame_buffer(frame_pool, pixel_count));
+                    .and_then(|slot| slot.replace(ReceivedBand { pixels, buffer }));
+                buffer = superseded.map_or_else(|| take_buffer(buffer_pool), |band| band.buffer);
             }
             WorkerData::Statistics(event) => {
                 // Fold this snapshot's increase into the grand totals; the publisher reads the
@@ -339,22 +355,23 @@ async fn serve_worker(
     }
 }
 
-/// Takes a frame buffer from the pool, or allocates one if the pool is empty.
-fn take_frame_buffer(frame_pool: &FramePool, pixel_count: usize) -> Vec<TimeTrackingPixel> {
-    let pooled = frame_pool.lock().expect("frame pool lock poisoned").pop();
-    pooled.unwrap_or_else(|| vec![TimeTrackingPixel::default(); pixel_count])
+/// Takes a buffer from the pool, or a new empty one if the pool is empty. Receiving a band grows the
+/// buffer as needed.
+fn take_buffer(buffer_pool: &BufferPool) -> Vec<TimeTrackingPixel> {
+    let pooled = buffer_pool.lock().expect("buffer pool lock poisoned").pop();
+    pooled.unwrap_or_default()
 }
 
-/// Renders at the configured frame rate: folds every framebuffer that arrived since the last tick
-/// into the long-term canvas (exact latest-write-per-pixel), draws the canvas to the framebuffer the
-/// sinks read, and returns the merged frames' buffers to the pool.
+/// Renders at the configured frame rate: folds every band that arrived since the last tick into the
+/// long-term canvas (exact latest-write-per-pixel), draws the canvas to the framebuffer the sinks
+/// read, and returns the merged bands' buffers to the pool.
 ///
 /// The canvas is persistent for the whole process lifetime, so it survives traffic gaps and worker
 /// restarts: with no new frames it keeps its last contents, and a restarted worker's blank frame
 /// can't overwrite live pixels (a blank pixel is never "newer" than real content).
 async fn render_loop(
     workers: Workers,
-    frame_pool: FramePool,
+    buffer_pool: BufferPool,
     render_fb: Arc<SimpleFrameBuffer>,
     config: WorkerConfig,
 ) {
@@ -366,37 +383,37 @@ async fn render_loop(
     loop {
         ticker.tick().await;
 
-        // Take the new frames out under a short lock, then merge outside it so worker connections
+        // Take the new bands out under a short lock, then merge outside it so worker connections
         // never block on rendering.
-        let frames: Vec<Vec<TimeTrackingPixel>> = workers
+        let bands: Vec<ReceivedBand> = workers
             .lock()
             .expect("workers lock poisoned")
             .values_mut()
             .filter_map(Option::take)
             .collect();
         // Nothing new: the sinks' framebuffer still shows the current canvas.
-        if frames.is_empty() {
+        if bands.is_empty() {
             continue;
         }
 
         // Merging and drawing take milliseconds, so they run on the blocking pool instead of
         // stalling a runtime worker thread.
         let render_fb = render_fb.clone();
-        let (rendered_canvas, merged_frames) = spawn_blocking(move || {
-            for frame in &frames {
-                canvas.merge(frame);
+        let (rendered_canvas, merged_bands) = spawn_blocking(move || {
+            for band in &bands {
+                canvas.merge(band.pixels.start, band.pixels());
             }
             canvas.draw_to_framebuffer(&render_fb);
-            (canvas, frames)
+            (canvas, bands)
         })
         .await
         .expect("rendering the canvas panicked");
 
         canvas = rendered_canvas;
-        frame_pool
+        buffer_pool
             .lock()
-            .expect("frame pool lock poisoned")
-            .extend(merged_frames);
+            .expect("buffer pool lock poisoned")
+            .extend(merged_bands.into_iter().map(|band| band.buffer));
     }
 }
 
