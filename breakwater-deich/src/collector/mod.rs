@@ -52,7 +52,7 @@ use crate::{
     canvas::Canvas,
     cli_args::CollectorCliArgs,
     collector::stats::CollectorStatistics,
-    metrics::{self, CollectorMetrics, METRICS_LOG_INTERVAL, StatisticsMetrics},
+    metrics::{self, BandReceiveMetrics, METRICS_LOG_INTERVAL, StatisticsMetrics},
     protocol::{
         self, ACCEPT_ERROR_BACKOFF, BandMap, Connection, Rows, WorkerConfig, WorkerData,
         frame_period,
@@ -220,21 +220,14 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     let membership = Arc::new(Membership::new(config.height));
     let links = Links::default();
 
-    // Persistent per-IP statistics: seed the grand totals from the save file (if any) so the "big
-    // numbers" survive restarts; the live per-worker view is rebuilt as workers (re)connect.
     let statistics_save_mode = StatisticsSaveMode::from(args.statistics_save_file);
-    let statistics = match &statistics_save_mode {
-        StatisticsSaveMode::Enabled { save_file, .. } => {
-            let save_point = StatisticsInformationEvent::load_from_file(save_file)?;
-            info!(%save_file, "Restored statistics from save file");
-            CollectorStatistics::from_save_point(save_point)
-        }
-        StatisticsSaveMode::Disabled => CollectorStatistics::default(),
-    };
-    let statistics: SharedStatistics = Arc::new(Mutex::new(statistics));
+    let statistics: SharedStatistics =
+        Arc::new(Mutex::new(restore_statistics(&statistics_save_mode)?));
 
-    let metrics =
-        Arc::new(CollectorMetrics::new().context("failed to register collector metrics")?);
+    let metrics = Arc::new(
+        BandReceiveMetrics::new("collector", "worker")
+            .context("failed to register collector metrics")?,
+    );
     metrics::serve(args.prometheus.prometheus_listen_address)?;
 
     // The breakwater sinks expect the memory layout of a [`SimpleFrameBuffer`], so the render loop
@@ -326,6 +319,19 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     Ok(())
 }
 
+/// Persistent per-IP statistics: seeds the grand totals from the save file (if any) so the "big
+/// numbers" survive restarts; the live per-worker view is rebuilt as workers (re)connect.
+fn restore_statistics(save_mode: &StatisticsSaveMode) -> eyre::Result<CollectorStatistics> {
+    match save_mode {
+        StatisticsSaveMode::Enabled { save_file, .. } => {
+            let save_point = StatisticsInformationEvent::load_from_file(save_file)?;
+            info!(%save_file, "Restored statistics from save file");
+            Ok(CollectorStatistics::from_save_point(save_point))
+        }
+        StatisticsSaveMode::Disabled => Ok(CollectorStatistics::default()),
+    }
+}
+
 /// Accepts worker connections forever, spawning a handler per connection. Never returns; a failed
 /// accept is logged and retried. The handlers belong to this future, so aborting its task closes
 /// every worker connection.
@@ -335,7 +341,7 @@ async fn accept_workers(
     membership: Arc<Membership>,
     links: Links,
     statistics: SharedStatistics,
-    metrics: Arc<CollectorMetrics>,
+    metrics: Arc<BandReceiveMetrics>,
     config: WorkerConfig,
 ) {
     let mut connections = JoinSet::new();
@@ -400,7 +406,7 @@ async fn handle_worker(
     membership: &Membership,
     links: &Links,
     statistics: &SharedStatistics,
-    metrics: &CollectorMetrics,
+    metrics: &BandReceiveMetrics,
 ) -> io::Result<()> {
     let (connection, hello) = protocol::accept(stream).await?;
     let worker_id = hello.worker_id;
@@ -476,7 +482,7 @@ async fn serve_worker(
     membership: &Membership,
     links: &Links,
     statistics: &SharedStatistics,
-    metrics: &CollectorMetrics,
+    metrics: &BandReceiveMetrics,
 ) -> io::Result<()> {
     connection.send_config(config).await?;
     // Only join now: the worker can't use a band map before it has its config.
@@ -513,7 +519,7 @@ async fn receive_from_worker(
     inbox: &BandInbox<Uuid>,
     links: &Links,
     statistics: &SharedStatistics,
-    metrics: &CollectorMetrics,
+    metrics: &BandReceiveMetrics,
 ) -> io::Result<()> {
     // Cache this worker's metric handles once, so the per-band path skips the label lookup.
     let recorder = metrics.recorder(worker_id);
@@ -607,7 +613,7 @@ async fn render_loop(
 /// Logs a per-interval summary of collector ingress (bytes/s and the implied link utilisation) plus
 /// the live worker count. Per-worker receive time and end-to-end latency live in the Prometheus
 /// histograms; this is just the at-a-glance "is the collector link keeping up" line. Never returns.
-async fn log_metrics(metrics: Arc<CollectorMetrics>, inbox: Arc<BandInbox<Uuid>>) {
+async fn log_metrics(metrics: Arc<BandReceiveMetrics>, inbox: Arc<BandInbox<Uuid>>) {
     let mut ticker = interval(METRICS_LOG_INTERVAL);
     let interval_secs = METRICS_LOG_INTERVAL.as_secs().max(1);
     let mut previous_bytes = 0u64;

@@ -56,7 +56,7 @@ pub async fn run(args: WorkerCliArgs) -> eyre::Result<()> {
     info!(%worker_id, "Starting worker");
 
     // Created once for the whole process so the metrics accumulate across sessions.
-    let metrics = WorkerMetrics::new().context("failed to register worker metrics")?;
+    let metrics = Arc::new(WorkerMetrics::new().context("failed to register worker metrics")?);
     metrics::serve(args.prometheus.prometheus_listen_address)?;
 
     tokio::select! {
@@ -72,30 +72,44 @@ pub async fn run(args: WorkerCliArgs) -> eyre::Result<()> {
     }
 }
 
-/// Logs a per-interval summary of the worker's send metrics (mean push time and frames lagged),
-/// diffing the cumulative Prometheus counters between ticks. Never returns.
+/// Logs a per-interval summary of the worker's metrics: pushes to the collector (mean push time and
+/// frames lagged), merging its band (mean merge time) and the bands it received to merge, diffing
+/// the cumulative Prometheus counters between ticks. Never returns.
 async fn log_metrics(metrics: &WorkerMetrics) {
     let mut ticker = interval(METRICS_LOG_INTERVAL);
-    let (mut prev_count, mut prev_sum, mut prev_lagged) = (0u64, 0.0, 0u64);
+    let interval_secs = METRICS_LOG_INTERVAL.as_secs_f64();
+    let mut previous_send = (0u64, 0.0);
+    let mut previous_merge = (0u64, 0.0);
+    let mut previous_lagged = 0u64;
+    let mut previous_band_bytes = 0u64;
 
     loop {
         ticker.tick().await;
-        let (count, sum) = metrics.send_totals();
+        let send = metrics.send_totals();
+        let merge = metrics.merge_totals();
         let lagged = metrics.lagged_total();
-        let frames = count - prev_count;
-        let mean_ms = if frames > 0 {
-            (sum - prev_sum) / frames as f64 * 1000.0
-        } else {
-            0.0
-        };
+        let band_bytes = metrics.bands.ingress_bytes_total();
+        let band_gbit_s = (band_bytes - previous_band_bytes) as f64 * 8.0 / interval_secs / 1e9;
         info!(
-            frames,
-            mean_send_ms = format!("{mean_ms:.1}"),
-            lagged = lagged - prev_lagged,
-            "Worker send metrics (last interval)"
+            frames = send.0 - previous_send.0,
+            mean_send_ms = format!("{:.1}", mean_ms(previous_send, send)),
+            lagged = lagged - previous_lagged,
+            mean_merge_ms = format!("{:.1}", mean_ms(previous_merge, merge)),
+            band_ingress_gbit_s = format!("{band_gbit_s:.2}"),
+            "Worker metrics (last interval)"
         );
-        (prev_count, prev_sum, prev_lagged) = (count, sum, lagged);
+        (previous_send, previous_merge) = (send, merge);
+        (previous_lagged, previous_band_bytes) = (lagged, band_bytes);
     }
+}
+
+/// The mean duration in ms of the samples between two cumulative (count, seconds) totals.
+fn mean_ms((previous_count, previous_sum): (u64, f64), (count, sum): (u64, f64)) -> f64 {
+    let samples = count - previous_count;
+    if samples == 0 {
+        return 0.0;
+    }
+    (sum - previous_sum) / samples as f64 * 1000.0
 }
 
 /// Runs sessions back-to-back forever; a session ending (connection lost, config change, error) is
@@ -103,7 +117,7 @@ async fn log_metrics(metrics: &WorkerMetrics) {
 async fn session_loop(
     args: &WorkerCliArgs,
     worker_id: Uuid,
-    metrics: &WorkerMetrics,
+    metrics: &Arc<WorkerMetrics>,
 ) -> eyre::Result<()> {
     loop {
         match run_session(args, worker_id, metrics).await {
@@ -126,7 +140,7 @@ async fn session_loop(
 async fn run_session(
     args: &WorkerCliArgs,
     worker_id: Uuid,
-    metrics: &WorkerMetrics,
+    metrics: &Arc<WorkerMetrics>,
 ) -> eyre::Result<()> {
     // Listen for bands before saying hello, so the port the collector hands out to the other
     // workers is the one we listen on, also when the OS picks it.
@@ -213,10 +227,10 @@ async fn run_session(
         ) => {
             result.context("band and statistics sync to the collector stopped")?;
         }
-        () = sender::send_bands(fb.clone(), config, worker_id, band_map_rx) => {
+        () = sender::send_bands(fb.clone(), config, worker_id, band_map_rx, metrics.clone()) => {
             unreachable!("sending bands never stops");
         }
-        () = owner::accept_bands(band_listener, config, inbox.clone()) => {
+        () = owner::accept_bands(band_listener, config, inbox.clone(), metrics.clone()) => {
             unreachable!("accepting bands never stops");
         }
     }
@@ -298,7 +312,7 @@ async fn push_to_collector(
                 }
                 own_band = match own_rows {
                     Some(rows) => {
-                        let band = merge_own_band(own_band, rows, fb, config, inbox).await;
+                        let band = merge_own_band(own_band, rows, fb, config, inbox, metrics).await;
                         connection
                             .send_band(get_current_ns_since_unix_epoch(), rows, config.width, band.as_bytes())
                             .await?;
@@ -341,6 +355,7 @@ async fn merge_own_band(
     fb: &Arc<TimeTrackingFrameBuffer>,
     config: WorkerConfig,
     inbox: &BandInbox<SocketAddr>,
+    metrics: &WorkerMetrics,
 ) -> Canvas {
     let pixels = rows.pixels(config.width);
     let mut band = match band {
@@ -350,6 +365,7 @@ async fn merge_own_band(
 
     let received = inbox.take_all();
     let fb = fb.clone();
+    let started = Instant::now();
     let (band, received) = spawn_blocking(move || {
         for received_band in &received {
             band.merge(received_band.pixels.start, received_band.pixels());
@@ -359,6 +375,7 @@ async fn merge_own_band(
     })
     .await
     .expect("merging the band panicked");
+    metrics.observe_merge(started.elapsed());
 
     inbox.recycle(received);
     band

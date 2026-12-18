@@ -1,6 +1,12 @@
 //! Sends this worker's bands to the other workers that own them.
 
-use std::{convert::Infallible, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use breakwater_parser::{TimeTrackingFrameBuffer, get_current_ns_since_unix_epoch};
 use tokio::{
@@ -11,7 +17,10 @@ use tokio::{
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::protocol::{self, BandMap, BandOwner, Rows, WorkerConfig, frame_period};
+use crate::{
+    metrics::WorkerMetrics,
+    protocol::{self, BandMap, BandOwner, Rows, WorkerConfig, frame_period},
+};
 
 /// Pause before reconnecting to a band owner after its connection failed.
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
@@ -25,6 +34,7 @@ pub async fn send_bands(
     config: WorkerConfig,
     worker_id: Uuid,
     mut band_map_rx: watch::Receiver<BandMap>,
+    metrics: Arc<WorkerMetrics>,
 ) {
     loop {
         let owners: Vec<(Rows, Uuid, SocketAddr)> = band_map_rx
@@ -51,6 +61,7 @@ pub async fn send_bands(
                 rows,
                 owner_id,
                 address,
+                metrics.clone(),
             ));
         }
 
@@ -70,9 +81,10 @@ async fn send_band(
     rows: Rows,
     owner_id: Uuid,
     address: SocketAddr,
+    metrics: Arc<WorkerMetrics>,
 ) {
     loop {
-        let Err(error) = stream_band(&fb, config, worker_id, rows, address).await;
+        let Err(error) = stream_band(&fb, config, worker_id, rows, address, &metrics).await;
         warn!(
             %owner_id,
             %address,
@@ -91,6 +103,7 @@ async fn stream_band(
     worker_id: Uuid,
     rows: Rows,
     address: SocketAddr,
+    metrics: &WorkerMetrics,
 ) -> io::Result<Infallible> {
     let mut connection = protocol::connect_band(address, worker_id).await?;
     let bytes = rows.bytes(config.width);
@@ -100,6 +113,7 @@ async fn stream_band(
 
     loop {
         ticker.tick().await;
+        let started = Instant::now();
         connection
             .send_band(
                 get_current_ns_since_unix_epoch(),
@@ -108,5 +122,6 @@ async fn stream_band(
                 &fb.as_raw_bytes()[bytes.clone()],
             )
             .await?;
+        metrics.observe_band_send(started.elapsed());
     }
 }

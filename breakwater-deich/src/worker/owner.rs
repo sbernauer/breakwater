@@ -2,6 +2,7 @@
 
 use std::{convert::Infallible, io, net::SocketAddr, sync::Arc};
 
+use breakwater_parser::TimeTrackingPixel;
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
@@ -11,6 +12,7 @@ use tracing::{debug, warn};
 
 use crate::{
     band::{BandInbox, ReceivedBand},
+    metrics::{BandRecorder, WorkerMetrics},
     protocol::{self, ACCEPT_ERROR_BACKOFF, Connection, WorkerConfig, WorkerData},
 };
 
@@ -25,6 +27,7 @@ pub async fn accept_bands(
     listener: Option<TcpListener>,
     config: WorkerConfig,
     inbox: Arc<BandInbox<SocketAddr>>,
+    metrics: Arc<WorkerMetrics>,
 ) {
     let Some(listener) = listener else {
         return std::future::pending().await;
@@ -45,8 +48,9 @@ pub async fn accept_bands(
         while connections.try_join_next().is_some() {}
 
         let inbox = inbox.clone();
+        let metrics = metrics.clone();
         connections.spawn(async move {
-            match receive_bands(stream, peer, config, &inbox).await {
+            match receive_bands(stream, peer, config, &inbox, &metrics).await {
                 // The read loop only ever returns on error; a clean disconnect shows up as EOF.
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                     debug!(%peer, "Band connection closed");
@@ -63,6 +67,7 @@ async fn receive_bands(
     peer: SocketAddr,
     config: WorkerConfig,
     inbox: &BandInbox<SocketAddr>,
+    metrics: &WorkerMetrics,
 ) -> io::Result<Infallible> {
     let (mut connection, sender_id) = protocol::accept_band(stream).await?;
     if !inbox.register(peer) {
@@ -72,7 +77,9 @@ async fn receive_bands(
     }
     debug!(%peer, %sender_id, "Band sender connected");
 
-    let Err(error) = receive_into_inbox(&mut connection, peer, config, inbox).await;
+    let recorder = metrics.bands.recorder(sender_id);
+    let Err(error) = receive_into_inbox(&mut connection, peer, config, inbox, &recorder).await;
+    metrics.bands.forget(sender_id);
     inbox.deregister(&peer);
     Err(error)
 }
@@ -82,11 +89,18 @@ async fn receive_into_inbox(
     peer: SocketAddr,
     config: WorkerConfig,
     inbox: &BandInbox<SocketAddr>,
+    recorder: &BandRecorder,
 ) -> io::Result<Infallible> {
     let mut buffer = inbox.take_buffer();
     loop {
         match connection.recv_worker_data(config, &mut buffer).await? {
-            WorkerData::Band { pixels, .. } => {
+            WorkerData::Band {
+                pixels,
+                recv_duration,
+                latency,
+            } => {
+                let bytes = (pixels.len() * size_of::<TimeTrackingPixel>()) as u64;
+                recorder.observe_band(recv_duration, latency, bytes);
                 buffer = inbox.put(&peer, ReceivedBand { pixels, buffer });
             }
             WorkerData::Statistics(_) => {
