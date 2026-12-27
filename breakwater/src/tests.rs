@@ -11,7 +11,7 @@ use breakwater_parser::{
     RefactoredParser, SharedMemoryFrameBuffer, SimdParser,
 };
 use rstest::{fixture, rstest};
-use tokio::sync::mpsc;
+use tokio::{io::AsyncWriteExt, sync::mpsc};
 
 use crate::{
     cli_args::DEFAULT_NETWORK_BUFFER_SIZE, server::handle_connection, statistics::StatisticsEvent,
@@ -38,6 +38,40 @@ fn statistics_channel() -> (
     mpsc::Receiver<StatisticsEvent>,
 ) {
     mpsc::channel(10000)
+}
+
+#[tokio::test]
+async fn failed_reply_releases_connection() {
+    let (mut client, stream) = tokio::io::duplex(64);
+    client.write_all(b"SIZE\n").await.unwrap();
+    drop(client);
+
+    let (tx, mut events) = statistics_channel();
+    let (dropped_tx, mut dropped) = mpsc::unbounded_channel();
+    let error = handle_connection(
+        stream,
+        ip(),
+        OriginalParser::new(fb()),
+        tx,
+        DEFAULT_NETWORK_BUFFER_SIZE,
+        Some(dropped_tx),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(dropped.try_recv().unwrap(), ip());
+    assert!(matches!(
+        events.try_recv(),
+        Ok(StatisticsEvent::ConnectionCreated { .. })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(StatisticsEvent::ConnectionClosed { .. })
+    ));
 }
 
 #[rstest]

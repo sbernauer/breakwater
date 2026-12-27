@@ -79,6 +79,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
         })
     }
 
+    #[instrument(skip(self), err)]
     pub async fn start(&mut self) -> eyre::Result<()> {
         let (connection_dropped_tx, mut connection_dropped_rx) =
             mpsc::unbounded_channel::<IpAddr>();
@@ -104,13 +105,14 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                 }
             }
 
-            // If you connect via IPv4 you often show up as embedded inside an IPv6 address
-            // Extracting the embedded information here, so we get the real (TM) address
-            let ip = stream
-                .peer_addr()
-                .context("failed to get ip from socket")?
-                .ip()
-                .to_canonical();
+            // A client can reset the socket between accept and peer_addr.
+            let ip = match stream.peer_addr() {
+                Ok(addr) => addr.ip().to_canonical(),
+                Err(err) => {
+                    tracing::debug!(?err, "dropping connection without a peer address");
+                    continue;
+                }
+            };
 
             if let Some(limit) = self.max_connections_per_ip {
                 let current_connections = self.connections_per_ip.entry(ip).or_default();
@@ -216,6 +218,7 @@ pub async fn handle_connection(
         .context("failed to allocate network connection buffer")?;
     let buffer = recv_buf.as_slice_mut();
     let mut response_buf = Vec::new();
+    let mut write_result = Ok(());
 
     // Number bytes left over **on the first bytes of the buffer** from the previous loop iteration
     let mut leftover_bytes_in_buffer = 0;
@@ -271,10 +274,10 @@ pub async fn handle_connection(
                 parser.parse(&buffer[..data_end + parser_lookahead], &mut response_buf);
 
             if !response_buf.is_empty() {
-                stream
-                    .write_all(&response_buf)
-                    .await
-                    .context(STATISTICS_SEND_ERR)?;
+                write_result = stream.write_all(&response_buf).await;
+                if write_result.is_err() {
+                    break;
+                }
                 response_buf.clear();
             }
 
@@ -317,5 +320,39 @@ pub async fn handle_connection(
 
     let _ = memadvise::advise(buffer.as_ptr() as _, buffer.len(), Advice::DontNeed);
 
-    Ok(())
+    write_result.context("failed to write response to client")
+}
+
+#[tokio::test]
+async fn accepts_connections_after_peer_reset() {
+    use breakwater_parser::SharedMemoryFrameBuffer;
+
+    let (tx, _rx) = mpsc::channel(10);
+    let mut server = Server::new(
+        &["127.0.0.1:0"],
+        Arc::new(SharedMemoryFrameBuffer::new(640, 480, None).unwrap()),
+        tx,
+        crate::cli_args::DEFAULT_NETWORK_BUFFER_SIZE,
+        None,
+        ParserImplementation::Original,
+    )
+    .await
+    .unwrap();
+    let listener = server.incoming_connections.iter().next().unwrap();
+    let addr = listener.as_ref().local_addr().unwrap();
+
+    // Reset the first connection while it is still queued for accept.
+    let first = TcpStream::connect(addr).await.unwrap();
+    first.set_zero_linger().unwrap();
+    drop(first);
+
+    let mut next = TcpStream::connect(addr).await.unwrap();
+    next.write_all(b"SIZE\n").await.unwrap();
+    let mut response = [0; 13];
+    tokio::select! {
+        result = server.start() => panic!("listener exited: {result:?}"),
+        result = next.read_exact(&mut response) => result.unwrap(),
+        () = tokio::time::sleep(Duration::from_secs(2)) => panic!("no response from listener"),
+    };
+    assert_eq!(&response, b"SIZE 640 480\n");
 }
