@@ -170,7 +170,8 @@ jobs:
       - name: Install cargo-hack
         run: cargo install cargo-hack --locked
       - name: Run tests for all feature combinations
-        run: cargo hack test --workspace --feature-powerset --mutually-exclusive-features time-tracking,alpha --mutually-exclusive-features time-tracking,binary-sync-pixels
+        # The optional SRT sink needs newer FFmpeg libraries than Ubuntu ships.
+        run: cargo hack test --workspace --feature-powerset --exclude-features srt --mutually-exclusive-features time-tracking,alpha --mutually-exclusive-features time-tracking,binary-sync-pixels
 
   run_build:
     name: Build for ${{ matrix.target }}

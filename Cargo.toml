@@ -15,10 +15,12 @@ edition = "2024"
 repository = "https://github.com/sbernauer/breakwater"
 
 [workspace.dependencies]
+ash = "0.38"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 bytemuck = { version = "1.25" }
 bytes = "1.12"
+cc = "1"
 chrono = "0.4"
 clap = { version = "4.6", features = ["derive"] }
 color-eyre = "0.6"
@@ -41,6 +43,7 @@ number_prefix = "0.4"
 ndi-sdk-sys = "0.1"
 page_size = "0.6"
 pixelbomber = "1.2"
+pkg-config = "0.3"
 prometheus_exporter = "0.8"
 rstest = "0.29"
 rusttype = "0.9"

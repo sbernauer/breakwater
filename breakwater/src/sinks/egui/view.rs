@@ -91,44 +91,58 @@ impl<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static> EguiView<FB> {
     }
 
     fn draw_canvas(&self, ctx: &egui::Context, view_port: ViewportConfig) {
-        // get egui background painter
-        let bg = ctx.layer_painter(egui::LayerId::background());
-        let bg_rect = bg.clip_rect();
-        let bg_ratio = bg_rect.aspect_ratio();
-
-        let vp_rect = Rect::from_min_size(
-            Pos2::new(view_port.x as _, view_port.y as _),
-            Vec2::new(view_port.width as _, view_port.height as _),
+        draw_canvas(
+            ctx,
+            self.canvas_texture_id,
+            self.canvas_texture.size(),
+            view_port,
         );
-        let vp_ratio = vp_rect.aspect_ratio();
-
-        // determine how to shrink the area we draw to
-        // to keep the correct aspect ratio
-        let mut w_shrink = 1.0;
-        let mut h_shrink = 1.0;
-
-        if vp_ratio > bg_ratio {
-            h_shrink = bg_ratio / vp_ratio;
-        } else {
-            w_shrink = vp_ratio / bg_ratio;
-        }
-
-        let fb_w = self.fb.get_width() as f32;
-        let fb_h = self.fb.get_height() as f32;
-        let vp_uv = Rect::from_two_pos(
-            Pos2::new(vp_rect.min.x / fb_w, vp_rect.min.y / fb_h),
-            Pos2::new(vp_rect.max.x / fb_w, vp_rect.max.y / fb_h),
-        );
-
-        let draw_rect = Rect::from_center_size(
-            bg_rect.center(),
-            Vec2::new(bg_rect.width() * w_shrink, bg_rect.height() * h_shrink),
-        );
-
-        // clear viewport
-        bg.rect_filled(bg_rect, 0.0, Color32::BLACK);
-        bg.image(self.canvas_texture_id, draw_rect, vp_uv, Color32::WHITE);
     }
+}
+
+pub(in crate::sinks) fn draw_canvas(
+    ctx: &egui::Context,
+    texture: TextureId,
+    size: eframe::wgpu::Extent3d,
+    view_port: ViewportConfig,
+) {
+    // get egui background painter
+    let bg = ctx.layer_painter(egui::LayerId::background());
+    let bg_rect = bg.clip_rect();
+    let bg_ratio = bg_rect.aspect_ratio();
+
+    let vp_rect = Rect::from_min_size(
+        Pos2::new(view_port.x as _, view_port.y as _),
+        Vec2::new(view_port.width as _, view_port.height as _),
+    );
+    let vp_ratio = vp_rect.aspect_ratio();
+
+    // determine how to shrink the area we draw to
+    // to keep the correct aspect ratio
+    let mut w_shrink = 1.0;
+    let mut h_shrink = 1.0;
+
+    if vp_ratio > bg_ratio {
+        h_shrink = bg_ratio / vp_ratio;
+    } else {
+        w_shrink = vp_ratio / bg_ratio;
+    }
+
+    let fb_w = size.width as f32;
+    let fb_h = size.height as f32;
+    let vp_uv = Rect::from_two_pos(
+        Pos2::new(vp_rect.min.x / fb_w, vp_rect.min.y / fb_h),
+        Pos2::new(vp_rect.max.x / fb_w, vp_rect.max.y / fb_h),
+    );
+
+    let draw_rect = Rect::from_center_size(
+        bg_rect.center(),
+        Vec2::new(bg_rect.width() * w_shrink, bg_rect.height() * h_shrink),
+    );
+
+    // clear viewport
+    bg.rect_filled(bg_rect, 0.0, Color32::BLACK);
+    bg.image(texture, draw_rect, vp_uv, Color32::WHITE);
 }
 
 impl<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static> eframe::App for EguiView<FB> {
@@ -237,25 +251,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> eframe::egui_wgpu::Callbac
         _egui_encoder: &mut eframe::wgpu::CommandEncoder,
         _callback_resources: &mut eframe::egui_wgpu::CallbackResources,
     ) -> Vec<eframe::wgpu::CommandBuffer> {
-        queue.write_texture(
-            TexelCopyTextureInfo {
-                texture: &self.texture,
-                mip_level: 0,
-                origin: eframe::wgpu::Origin3d::ZERO,
-                aspect: eframe::wgpu::TextureAspect::All,
-            },
-            self.fb.pixel_color_bytes(),
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(self.fb.get_width() as u32 * 4 /* bytes per texel */),
-                rows_per_image: Some(self.fb.get_height() as _),
-            },
-            eframe::wgpu::Extent3d {
-                width: self.fb.get_width() as _,
-                height: self.fb.get_height() as _,
-                depth_or_array_layers: 1,
-            },
-        );
+        upload_canvas(queue, &self.texture, self.fb.pixel_color_bytes());
 
         vec![]
     }
@@ -267,4 +263,26 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> eframe::egui_wgpu::Callbac
         _callback_resources: &eframe::egui_wgpu::CallbackResources,
     ) {
     }
+}
+
+pub(in crate::sinks) fn upload_canvas(
+    queue: &eframe::wgpu::Queue,
+    texture: &Texture,
+    pixels: &[u8],
+) {
+    queue.write_texture(
+        TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: eframe::wgpu::Origin3d::ZERO,
+            aspect: eframe::wgpu::TextureAspect::All,
+        },
+        pixels,
+        TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(texture.width() * 4),
+            rows_per_image: Some(texture.height()),
+        },
+        texture.size(),
+    );
 }

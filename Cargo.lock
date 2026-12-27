@@ -817,12 +817,14 @@ dependencies = [
 name = "breakwater"
 version = "0.23.0"
 dependencies = [
+ "ash",
  "async-trait",
  "axum",
  "breakwater-egui-overlay",
  "breakwater-parser",
  "bytemuck",
  "bytes",
+ "cc",
  "chrono",
  "clap",
  "color-eyre",
@@ -839,6 +841,7 @@ dependencies = [
  "ndi-sdk-sys",
  "number_prefix",
  "page_size 0.6.0",
+ "pkg-config",
  "prometheus_exporter",
  "rstest",
  "rusttype",

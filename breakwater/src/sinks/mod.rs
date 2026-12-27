@@ -20,6 +20,8 @@ pub mod egui;
 pub mod ffmpeg;
 #[cfg(feature = "ndi")]
 pub mod ndi;
+#[cfg(all(feature = "srt", target_os = "linux"))]
+pub mod srt;
 #[cfg(feature = "vnc")]
 pub mod vnc;
 #[cfg(feature = "web")]
@@ -51,6 +53,8 @@ pub enum Sink {
     Winit,
     #[cfg(feature = "ndi")]
     Ndi,
+    #[cfg(all(feature = "srt", target_os = "linux"))]
+    Srt,
     #[cfg(feature = "vnc")]
     Vnc,
     #[cfg(feature = "web")]
@@ -95,7 +99,27 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
         }));
     }
 
-    // Egui needs some special handling around threads, so it differs a bit
+    // Both egui renderers own the overlay plugin on the main thread.
+    #[cfg(all(feature = "srt", target_os = "linux"))]
+    if enabled_sinks.contains(&Sink::Srt) {
+        tokio::spawn(wait_for_shutdown(
+            terminate_signal_tx.clone(),
+            terminate_signal_rx.resubscribe(),
+        ));
+        let result = srt::run(
+            &cli_args.srt_sink,
+            fb.as_ref(),
+            fps,
+            advertised_endpoints,
+            statistics_information_rx,
+            terminate_signal_rx,
+        )
+        .await;
+        let _ = terminate_signal_tx.send(());
+        result.context("failed to run SRT sink")?;
+        return Ok((sink_tasks, ffmpeg_thread_present));
+    }
+
     #[cfg(feature = "egui")]
     {
         use crate::sinks::egui::EguiSink;

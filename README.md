@@ -178,6 +178,7 @@ As of writing the following features are supported:
 * `web` (enabled by default): Starts a web server serving a Web UI, which shows the canvas, live statistics and a chat.
 * `web-libdeflate` (disabled by default): Compresses the `web` sink's frames with libdeflate instead of the default zlib-rs. Offers a better compression/CPU usage ratio, but needs a C compiler to build (the library itself is vendored, there is nothing to install). See [the web sink's README](breakwater/src/sinks/web/README.md).
 * `ndi` (disabled by default): Enables NDI video streaming. This requires the proprietary NDI SDK to be installed, see below.
+* `srt` (disabled by default, Linux): Streams [named crops over encrypted SRT](#srt) using a headless egui renderer and hardware video encoders.
 * `vnc` (disabled by default): Starts a VNC server, where users can connect to. Needs `libvncserver-dev` to be installed. Please note that the VNC server offers basically no latency, but consumes quite some CPU.
 * `alpha` (disabled by default): Respect alpha values during `PX` commands. Disabled by default as this can cause performance degradation.
 * `binary-set-pixel` (disabled by default): Allows use of the `PB` command.
@@ -209,6 +210,38 @@ Tested versions of the NDI SDK include version 6.3.2.0; any NDI 6 release should
 Breakwater’s use of NDI is conventional. The framerate and resolution of the NDI stream are set according to the command-line parameters (`--width`, `--height`, and `--fps`). Pixel format is `RGBX` (aka. 32-bit aligned RGB without alpha). No audio stream is added. The source is advertised via mDNS and does not use any custom groups.
 
 Disclaimer: This project is not in any way affiliated with NDI® or NewTek/Vizrt. NDI is a registered trademark of NDI Vizrt AB.
+
+## SRT
+
+The `srt` sink renders the full canvas once, then encodes each named rectangle as a separate video-only MPEG-TS stream. It runs without a display server. The built-in overlay starts 20 pixels from the top left of each crop and shows the addresses selected by `--advertised-endpoint`. Use `--srt-ui path/to/overlay.so` for a [custom overlay](docs/custom-overlay.md); it sees the whole canvas as viewport 0 at one pixel per point. The `srt` and native `egui` sinks both need the main thread and cannot run together.
+
+Build on Linux with a C compiler, `pkg-config`, Vulkan headers and loader, libsrt 1.5 with encryption, and FFmpeg 9.1 development libraries (`libavutil`, `libavfilter`, `libavcodec`, `libavformat`). The default Docker image does not include this feature. Use a Vulkan 1.3 GPU and driver with at least one of these paths:
+
+* **NVENC**: FFmpeg with Vulkan/CUDA interop, `scale_cuda` and `h264_nvenc` or `hevc_nvenc`. Install an NVIDIA driver compatible with your FFmpeg build. The composite transfers once per frame to CUDA on the same GPU. FFmpeg crops and converts it to NV12 for each encoder.
+* **Vulkan Video**: FFmpeg with `scale_vulkan` and `h264_vulkan` or `hevc_vulkan`. Requires a video encode queue, video maintenance 1 and NV12 images usable for both shader writes and encoding. The conversion writes directly to the encoder surfaces.
+
+`--srt-encoder auto` tries the whole group on NVENC, then Vulkan Video at startup. Force `nvenc` or `vulkan` to test one path. Neither path reads raw frames back to the CPU. Check that the selected GPU supports enough concurrent sessions for all outputs.
+
+For six vertically stacked 1080p50 displays, set `PIXELSTREAM_PASSPHRASE` in the service environment (10–79 bytes, shared with the receivers) and run:
+
+```bash
+cargo run --release -p breakwater --no-default-features --features srt -- \
+  --enable-sink srt --width 1920 --height 6480 --fps 50 \
+  --srt-output node01=0x0,1920x1080 \
+  --srt-output node02=0x1080,1920x1080 \
+  --srt-output node03=0x2160,1920x1080 \
+  --srt-output node04=0x3240,1920x1080 \
+  --srt-output node05=0x4320,1920x1080 \
+  --srt-output node06=0x5400,1920x1080
+```
+
+Each `NAME=XxY,WxH` uses a unique, case-sensitive SRT stream ID and top-left pixel coordinates. Rectangles can overlap. Width and height must be positive, even, and supported by the encoder. The largest canvas coordinate in this example is 6479.
+
+Receivers connect in **caller** mode to the same UDP port (`--srt-listen-address [::]:5600` by default), with their `streamid`, the shared passphrase and `pbkeylen=16`. For example, configure the first receiver with `srt://server:5600?mode=caller&streamid=node01&pbkeylen=16` and supply the passphrase through its secret settings. `--srt-latency-ms` defaults to 50; the peer can negotiate a longer delay. Unknown or absent IDs are rejected. Anyone with the passphrase can request any configured ID; a new authenticated caller replaces the previous caller for that ID.
+
+`--srt-codec h264` (default) or `h265` applies to every node. The streams use 8-bit 4:2:0, no B-frames and a keyframe every `--fps` encoded frames. `--srt-bitrate 30000` and `--srt-max-bitrate 60000` set the target and maximum in kbit/s **per stream**. Rate control depends on the encoder and driver. All encoders run even when disconnected. Callers join on a keyframe. The streams share sender-relative timestamps (1,800 ticks per frame at 50 fps); missed ticks leave identical gaps across the group. Receivers handle wall-clock synchronization. A slow or disconnected caller can reconnect independently. A fatal sink failure stops Breakwater.
+
+On a host with a GPU capable of six 1080p50 encodes and `ffprobe` built with SRT, run `cargo test -p breakwater --features srt --test srt -- --ignored` to check frame cadence, matching timestamps on two encrypted streams and a reconnect.
 
 ## Custom overlay for the egui native display
 

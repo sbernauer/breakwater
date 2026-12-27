@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Add the optional Linux `srt` sink for synchronized H.264 or H.265 streams of named egui canvas regions over encrypted SRT.
 - Add the experimental `simd` parser, select it with `--parser simd` ([#108]).
   It parses shuffled commands up to 2.5x faster than `original` and needs ~20% fewer CPU cycles per byte in the server, but is slower for commands with 1-digit coordinates (as used with `OFFSET`).
   It only recognizes commands at the start of a line and may set a pixel for `PX` commands with invalid coordinates.

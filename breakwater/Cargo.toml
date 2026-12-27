@@ -49,6 +49,13 @@ tracing.workspace = true
 vncserver = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ash = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = { workspace = true, optional = true }
+pkg-config = { workspace = true, optional = true }
+
 [dev-dependencies]
 rstest.workspace = true
 
@@ -69,6 +76,7 @@ alpha = ["breakwater-parser/alpha"]
 binary-set-pixel = ["breakwater-parser/binary-set-pixel"]
 binary-sync-pixels = ["breakwater-parser/binary-sync-pixels"]
 egui = ["dep:breakwater-egui-overlay", "dep:bytemuck", "dep:eframe", "dep:egui", "dep:libloading"]
+srt = ["egui", "dep:ash", "dep:cc", "dep:pkg-config"]
 winit = ["dep:softbuffer", "dep:winit"]
 vnc = ["dep:vncserver", "dep:number_prefix", "dep:rusttype"]
 ndi = ["dep:ndi-sdk-sys"]

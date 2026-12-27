@@ -16,6 +16,10 @@ pub struct SinkCliArgs {
     #[clap(flatten)]
     pub egui_sink: crate::sinks::egui::EguiSinkCliArgs,
 
+    #[cfg(all(feature = "srt", target_os = "linux"))]
+    #[clap(flatten)]
+    pub srt_sink: crate::sinks::srt::SrtSinkCliArgs,
+
     // winit doesn't have any CLI arguments
     #[cfg(feature = "ndi")]
     #[clap(flatten)]
@@ -89,6 +93,22 @@ impl SinkCliArgs {
             self.ffmpeg_sink
                 .validate()
                 .map_err(|msg| cmd.error(ErrorKind::MissingRequiredArgument, msg))?;
+        }
+        #[cfg(all(feature = "srt", target_os = "linux"))]
+        if self.enabled_sinks.contains(&Sink::Srt) {
+            if self.enabled_sinks.contains(&Sink::Egui) {
+                return Err(cmd.error(
+                    ErrorKind::ArgumentConflict,
+                    "the egui and srt sinks both require the main thread",
+                ));
+            }
+            self.srt_sink
+                .validate(
+                    *matches.get_one::<usize>("width").unwrap(),
+                    *matches.get_one::<usize>("height").unwrap(),
+                    *matches.get_one::<u32>("fps").unwrap(),
+                )
+                .map_err(|e| cmd.error(ErrorKind::ValueValidation, e))?;
         }
 
         #[cfg(all(feature = "egui", feature = "winit"))]

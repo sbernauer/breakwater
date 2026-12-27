@@ -123,6 +123,27 @@ extern "C" fn draw_ui(
         return;
     }
 
+    draw_stats(
+        ctx,
+        None,
+        advertised_endpoints,
+        connections,
+        ips_v6,
+        ips_v4,
+        bytes_per_s,
+    );
+}
+
+/// Draw the built-in overlay in a movable window or at a fixed offset in a canvas crop.
+pub fn draw_stats(
+    ctx: &egui::Context,
+    crop: Option<(usize, egui::Rect)>,
+    advertised_endpoints: &[String],
+    connections: u32,
+    ips_v6: u32,
+    ips_v4: u32,
+    bytes_per_s: u64,
+) {
     let stats_frame = egui::Frame {
         fill: COLOR_BACKGROUND.gamma_multiply(0.7),
         stroke: egui::Stroke::new(1.0_f32, COLOR_PRIMARY),
@@ -132,82 +153,90 @@ extern "C" fn draw_ui(
         outer_margin: Margin::same(12),
     };
 
-    egui::Area::new(egui::Id::unique("overlay_area"))
-        .movable(true)
-        .default_pos(egui::pos2(20.0, 20.0))
-        .show(ctx, |ui| {
-            stats_frame.show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("breakwater | Pixelflut")
-                        .size(48.0)
-                        .color(COLOR_HIGHLIGHT),
-                );
-                ui.separator();
+    let id = egui::Id::unique("overlay_area");
+    let offset = egui::vec2(20.0, 20.0);
+    let area = match crop {
+        Some((index, rect)) => egui::Area::new(id.with(index))
+            .fixed_pos(rect.min + offset)
+            .constrain_to(rect)
+            .constrain(false),
+        None => egui::Area::new(id)
+            .movable(true)
+            .default_pos(offset.to_pos2()),
+    };
+    area.show(ctx, |ui| {
+        stats_frame.show(ui, |ui| {
+            ui.label(
+                egui::RichText::new("breakwater | Pixelflut")
+                    .size(48.0)
+                    .color(COLOR_HIGHLIGHT),
+            );
+            ui.separator();
 
-                egui::Grid::new(egui::Id::unique("stats_header_grid")).show(ui, |ui| {
-                    for ep in advertised_endpoints {
-                        ui.label(
-                            egui::RichText::new(ep)
-                                .color(COLOR_HIGHLIGHT)
-                                .size(32.0)
-                                .strong(),
-                        );
-                        ui.end_row();
-                    }
-                });
-
-                ui.separator();
-                egui::Grid::new(egui::Id::unique("stats_metrics_grid")).show(ui, |ui| {
+            egui::Grid::new(egui::Id::unique("stats_header_grid")).show(ui, |ui| {
+                for ep in advertised_endpoints {
                     ui.label(
-                        egui::RichText::new("Connections: ")
+                        egui::RichText::new(ep)
                             .color(COLOR_HIGHLIGHT)
-                            .size(24.0),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("{connections}"))
-                            .color(COLOR_HIGHLIGHT)
-                            .size(24.0)
-                            .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new("IPv6: ")
-                            .color(COLOR_HIGHLIGHT)
-                            .size(24.0),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("{ips_v6}"))
-                            .color(COLOR_HIGHLIGHT)
-                            .size(24.0)
+                            .size(32.0)
                             .strong(),
                     );
                     ui.end_row();
-                    ui.label(
-                        egui::RichText::new("RX: ")
-                            .color(COLOR_HIGHLIGHT)
-                            .size(24.0),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{:.2} GBit/s       ",
-                            (bytes_per_s * 8) as f32 / 1024.0 / 1024.0 / 1024.0
-                        ))
+                }
+            });
+
+            ui.separator();
+            egui::Grid::new(egui::Id::unique("stats_metrics_grid")).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Connections: ")
+                        .color(COLOR_HIGHLIGHT)
+                        .size(24.0),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{connections}"))
                         .color(COLOR_HIGHLIGHT)
                         .size(24.0)
                         .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new("IPv4: ")
-                            .color(COLOR_HIGHLIGHT)
-                            .size(24.0),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("{ips_v4}"))
-                            .color(COLOR_HIGHLIGHT)
-                            .size(24.0)
-                            .strong(),
-                    );
-                    ui.end_row();
-                });
+                );
+                ui.label(
+                    egui::RichText::new("IPv6: ")
+                        .color(COLOR_HIGHLIGHT)
+                        .size(24.0),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{ips_v6}"))
+                        .color(COLOR_HIGHLIGHT)
+                        .size(24.0)
+                        .strong(),
+                );
+                ui.end_row();
+                ui.label(
+                    egui::RichText::new("RX: ")
+                        .color(COLOR_HIGHLIGHT)
+                        .size(24.0),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{:.2} GBit/s       ",
+                        (bytes_per_s * 8) as f32 / 1024.0 / 1024.0 / 1024.0
+                    ))
+                    .color(COLOR_HIGHLIGHT)
+                    .size(24.0)
+                    .strong(),
+                );
+                ui.label(
+                    egui::RichText::new("IPv4: ")
+                        .color(COLOR_HIGHLIGHT)
+                        .size(24.0),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{ips_v4}"))
+                        .color(COLOR_HIGHLIGHT)
+                        .size(24.0)
+                        .strong(),
+                );
+                ui.end_row();
             });
         });
+    });
 }

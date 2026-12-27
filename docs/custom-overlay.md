@@ -105,8 +105,10 @@ cargo build --release
 Use it with breakwater
 
 ```bash
-breakwater --ui path/to/your/overlay.so
+breakwater --enable-sink egui --egui-ui path/to/your/overlay.so
 ```
+
+For the [headless SRT sink](../README.md#srt), add `--srt-ui path/to/your/overlay.so` to your SRT command. Draw on the full canvas at viewport index 0. The output rectangles are cut after the overlay is drawn.
 
 **Note**: It is important that you match the compiler version and configuration between breakwater and your overlay.
 That includes that you only use the `--release` version of breakwater with the `--release` version of your overlay.

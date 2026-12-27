@@ -2,8 +2,8 @@ use std::{fmt::Display, str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use breakwater_parser::{FrameBuffer, PixelColorBytes};
-use color_eyre::eyre::{self, Context};
-use dynamic_overlay::UiOverlay;
+use color_eyre::eyre;
+pub(super) use dynamic_overlay::UiOverlay;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::instrument;
@@ -15,7 +15,7 @@ use crate::{
 };
 
 mod dynamic_overlay;
-mod view;
+pub(super) mod view;
 
 #[derive(Clone, Debug, clap::Args)]
 #[command(next_help_heading = "egui sink options")]
@@ -106,13 +106,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static> EguiSink<FB> {
             viewports.clone()
         };
 
-        let ui_overlay = Arc::new({
-            if let Some(ui) = ui.as_ref() {
-                dynamic_overlay::load_and_check(ui).context("failed to load dynamic overlay")?
-            } else {
-                UiOverlay::BuiltIn
-            }
-        });
+        let ui_overlay = Arc::new(UiOverlay::load(ui.as_deref())?);
 
         Ok(Self {
             fb,

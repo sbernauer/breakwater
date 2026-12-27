@@ -23,6 +23,13 @@ unsafe impl Send for UiOverlay {}
 unsafe impl Sync for UiOverlay {}
 
 impl UiOverlay {
+    pub fn load(path: Option<&Path>) -> eyre::Result<Self> {
+        match path {
+            Some(path) => load_and_check(path).context("failed to load dynamic overlay"),
+            None => Ok(Self::BuiltIn),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_ui(
         &self,
