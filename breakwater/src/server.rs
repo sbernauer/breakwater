@@ -106,11 +106,15 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
 
             // If you connect via IPv4 you often show up as embedded inside an IPv6 address
             // Extracting the embedded information here, so we get the real (TM) address
-            let ip = stream
-                .peer_addr()
-                .context("failed to get ip from socket")?
-                .ip()
-                .to_canonical();
+            let ip = match stream.peer_addr() {
+                Ok(connection) => connection,
+                Err(err) => {
+                    tracing::error!(?err, "failed to accept new client connection");
+                    continue;
+                }
+            }
+            .ip()
+            .to_canonical();
 
             if let Some(limit) = self.max_connections_per_ip {
                 let current_connections = self.connections_per_ip.entry(ip).or_default();
