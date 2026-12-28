@@ -107,7 +107,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
             // If you connect via IPv4 you often show up as embedded inside an IPv6 address
             // Extracting the embedded information here, so we get the real (TM) address
             let ip = match stream.peer_addr() {
-                Ok(connection) => connection,
+                Ok(addr) => addr,
                 Err(err) => {
                     tracing::error!(?err, "failed to accept new client connection");
                     continue;
