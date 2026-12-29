@@ -24,8 +24,8 @@ clap = { version = "4.6", features = ["derive"] }
 color-eyre = "0.6"
 const_format = "0.2"
 criterion = { version = "0.8", features = ["async_tokio"] }
-eframe = "0.38"
-egui = "0.38"
+eframe = "0.37"
+egui = "0.37"
 fearless_simd = "1.4"
 fearless_simd_macros = "0.1"
 futures = "0.3"
