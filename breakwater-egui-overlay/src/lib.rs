@@ -20,7 +20,7 @@ const BREAKWATER_VERSION: *const std::ffi::c_char =
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast();
 
 /// egui doesn't export its version, a test checks that this matches the `Cargo.lock`
-const EGUI_VERSION: &std::ffi::CStr = c"0.38";
+const EGUI_VERSION: &std::ffi::CStr = c"0.38.1";
 
 /// Breakwater only loads overlays with the same versions, as Rust types such as `egui::Context` are passed to them.
 //
@@ -239,8 +239,8 @@ mod tests {
             .and_then(|line| line.strip_prefix(r#"version = ""#)?.strip_suffix('"'))
             .expect("Cargo.lock should contain egui");
 
-        assert!(
-            locked_version.starts_with(&format!("{egui_version}.")),
+        assert_eq!(
+            egui_version, locked_version,
             "EGUI_VERSION is {egui_version}, but Cargo.lock contains egui {locked_version}. Please update EGUI_VERSION"
         );
     }

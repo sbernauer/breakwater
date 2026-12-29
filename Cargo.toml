@@ -25,8 +25,10 @@ color-eyre = "0.6"
 const_format = "0.2"
 criterion = { version = "0.8", features = ["async_tokio"] }
 eframe = "0.38"
+# Overlays share the types of egui with breakwater, and private struct layouts change in patch releases. The exact
+# version keeps overlays from resolving a different one.
 # Note: Also update the `EGUI_VERSION` const (a test checks this)
-egui = "0.38"
+egui = "=0.38.1"
 fearless_simd = "1.4"
 fearless_simd_macros = "0.1"
 futures = "0.3"
