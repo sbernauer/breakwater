@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-29
+
 ### Added
 
 - Add the experimental `simd` parser, select it with `--parser simd` ([#108]).
@@ -14,13 +16,13 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Rewrite the canvas rendering of the `egui` sink: it now displays the canvas as an egui texture instead of using a custom renderer ([#106]).
-- The `web` sink compresses its frames with [sirocco](https://crates.io/crates/sirocco) instead of zlib-rs.
+- The `web` sink compresses its frames with [sirocco](https://crates.io/crates/sirocco) instead of zlib-rs ([#120]).
   At the default compression level it sends 16-18% less traffic per viewer and needs 16-50% less CPU, depending on the canvas.
   Builds with the `web-libdeflate` feature still use libdeflate.
-- BREAKING: The Docker image compresses the frames of the `web` sink with sirocco instead of libdeflate.
+- BREAKING: The Docker image compresses the frames of the `web` sink with sirocco instead of libdeflate ([#120]).
   At the default compression level it needs 35-52% less CPU, but sends 5-6% more traffic per viewer.
   `--web-frame-compression-level` only accepts levels up to 9 instead of 12, so breakwater refuses to start with a higher one.
-- BREAKING: Custom egui overlays need to export `versions_v2()` instead of `versions()`, see [the docs](docs/custom-overlay.md).
+- BREAKING: Custom egui overlays need to export `versions_v2()` instead of `versions()`, see [the docs](https://github.com/sbernauer/breakwater/blob/0.24.0/docs/custom-overlay.md) ([#121]).
   Breakwater now also checks the egui version of the overlay.
   Previously, it could crash when loading an overlay built against a different egui version.
 
@@ -29,7 +31,11 @@ All notable changes to this project will be documented in this file.
 - Keep accepting new connections when a client resets its connection right after connecting ([#119]).
   Previously, a single such client stopped breakwater from accepting any new connections until it was restarted.
 
+[#106]: https://github.com/sbernauer/breakwater/pull/106
+[#108]: https://github.com/sbernauer/breakwater/pull/108
 [#119]: https://github.com/sbernauer/breakwater/pull/119
+[#120]: https://github.com/sbernauer/breakwater/pull/120
+[#121]: https://github.com/sbernauer/breakwater/pull/121
 
 ## [0.23.0] - 2026-11-02
 
@@ -79,9 +85,7 @@ All notable changes to this project will be documented in this file.
 [#103]: https://github.com/sbernauer/breakwater/pull/103
 [#104]: https://github.com/sbernauer/breakwater/pull/104
 [#105]: https://github.com/sbernauer/breakwater/pull/105
-[#106]: https://github.com/sbernauer/breakwater/pull/106
 [#107]: https://github.com/sbernauer/breakwater/pull/107
-[#108]: https://github.com/sbernauer/breakwater/pull/108
 [#109]: https://github.com/sbernauer/breakwater/pull/109
 [#110]: https://github.com/sbernauer/breakwater/pull/110
 [#113]: https://github.com/sbernauer/breakwater/pull/113
