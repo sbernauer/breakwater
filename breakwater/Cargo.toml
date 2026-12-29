@@ -25,7 +25,6 @@ color-eyre.workspace = true
 const_format.workspace = true
 eframe = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
-flate2 = { workspace = true, optional = true }
 futures.workspace = true
 humantime.workspace = true
 libdeflater = { workspace = true, optional = true }
@@ -40,6 +39,7 @@ rusttype = { workspace = true, optional = true }
 serde_json.workspace = true
 serde.workspace = true
 simple_moving_average.workspace = true
+sirocco = { workspace = true, optional = true }
 softbuffer = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio-stream.workspace = true
@@ -58,7 +58,7 @@ rstest.workspace = true
 # Yes, egui and winit require a graphical environment, but most people getting started with
 # breakwater will likely do that on a desktop, servers admins generally know what they are doing (tm).
 # The web sink is enabled by default as well: It is the easiest way to let people watch the canvas
-# on a server. It compresses frames with zlib-rs, which is pure Rust, so having it on by default
+# on a server. It compresses frames with sirocco, which is pure Rust, so having it on by default
 # doesn't force a C toolchain on anyone.
 default = ["prometheus", "egui", "winit", "web"]
 
@@ -72,10 +72,11 @@ egui = ["dep:breakwater-egui-overlay", "dep:bytemuck", "dep:eframe", "dep:egui",
 winit = ["dep:softbuffer", "dep:winit"]
 vnc = ["dep:vncserver", "dep:number_prefix", "dep:rusttype"]
 ndi = ["dep:ndi-sdk-sys"]
-web = ["dep:axum", "dep:bytes", "dep:flate2"]
-# Compress the web sink's frames with libdeflate instead of the default zlib-rs. libdeflate is C,
+web = ["dep:axum", "dep:bytes", "dep:sirocco"]
+# Compress the web sink's frames with libdeflate instead of the default sirocco. libdeflate is C,
 # but vendored and built from source, so there is no system library to install - you only need a C
-# compiler at build time. In exchange it gives a noticeably better compression per CPU.
+# compiler at build time. At the default compression level it sends ~5% less traffic, but needs
+# 1.5x to 2x the CPU.
 # See breakwater/src/sinks/web/README.md for performance details.
 web-libdeflate = ["web", "dep:libdeflater"]
 
