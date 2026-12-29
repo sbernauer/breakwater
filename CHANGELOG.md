@@ -15,6 +15,13 @@ All notable changes to this project will be documented in this file.
 
 - Rewrite the canvas rendering of the `egui` sink: it now displays the canvas as an egui texture instead of using a custom renderer ([#106]).
 
+### Fixed
+
+- Keep accepting new connections when a client resets its connection right after connecting ([#119]).
+  Previously, a single such client stopped breakwater from accepting any new connections until it was restarted.
+
+[#119]: https://github.com/sbernauer/breakwater/pull/119
+
 ## [0.23.0] - 2026-11-02
 
 ### Added
