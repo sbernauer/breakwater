@@ -20,6 +20,9 @@ All notable changes to this project will be documented in this file.
 - BREAKING: The Docker image compresses the frames of the `web` sink with sirocco instead of libdeflate.
   At the default compression level it needs 35-52% less CPU, but sends 5-6% more traffic per viewer.
   `--web-frame-compression-level` only accepts levels up to 9 instead of 12, so breakwater refuses to start with a higher one.
+- BREAKING: Custom egui overlays need to export `versions_v2()` instead of `versions()`, see [the docs](docs/custom-overlay.md).
+  Breakwater now also checks the egui version of the overlay.
+  Previously, it could crash when loading an overlay built against a different egui version.
 
 ### Fixed
 
