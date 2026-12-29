@@ -104,17 +104,19 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                 }
             }
 
-            // If you connect via IPv4 you often show up as embedded inside an IPv6 address
-            // Extracting the embedded information here, so we get the real (TM) address
             let ip = match stream.peer_addr() {
-                Ok(addr) => addr,
+                // If you connect via IPv4 you often show up as embedded inside an IPv6 address
+                // Extracting the embedded information here, so we get the real (TM) address
+                Ok(addr) => addr.ip().to_canonical(),
+                // E.g. the client already reset the connection, so there is nothing left to serve.
                 Err(err) => {
-                    tracing::error!(?err, "failed to accept new client connection");
+                    tracing::error!(
+                        ?err,
+                        "failed to get peer ip of new client connection, dropping it"
+                    );
                     continue;
                 }
-            }
-            .ip()
-            .to_canonical();
+            };
 
             if let Some(limit) = self.max_connections_per_ip {
                 let current_connections = self.connections_per_ip.entry(ip).or_default();
