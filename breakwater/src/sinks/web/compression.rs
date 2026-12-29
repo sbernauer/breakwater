@@ -17,40 +17,40 @@ trait CompressionBackend: Copy {
     fn compress(self, data: &[u8]) -> eyre::Result<Vec<u8>>;
 }
 
-/// The default: zlib-rs, the fastest of the zlib-compatible encoders and pure Rust, so the web
-/// sink stays buildable without a C toolchain.
+/// The default: sirocco, which needs the least CPU of all encoders we measured and is pure Rust, so
+/// the web sink stays buildable without a C toolchain.
 #[cfg(not(feature = "web-libdeflate"))]
 mod backend {
-    use std::io::Write;
-
-    use color_eyre::eyre::{self, Context};
-    use flate2::{Compression, write::ZlibEncoder};
+    use color_eyre::eyre;
+    use sirocco::{Format, deflate::Level};
 
     use super::CompressionBackend;
 
     #[derive(Clone, Copy)]
-    pub struct Compressor(Compression);
+    pub struct Compressor(Level);
 
     impl CompressionBackend for Compressor {
         const MAX_LEVEL: u32 = 9;
 
-        // Can't fail, but the libdeflate backend can and both need the same signature.
         fn new(level: u32) -> eyre::Result<Self> {
-            Ok(Self(Compression::new(level)))
+            // The caller restricts this to the range we accept, so this should not fail.
+            // `Level::new` panics on anything higher.
+            eyre::ensure!(
+                level <= Self::MAX_LEVEL,
+                "invalid frame compression level {level}"
+            );
+
+            Ok(Self(Level::new(level as u8)))
         }
 
         fn compress(self, data: &[u8]) -> eyre::Result<Vec<u8>> {
-            let mut encoder = ZlibEncoder::new(Vec::new(), self.0);
-            encoder
-                .write_all(data)
-                .context("failed to compress frame chunk")?;
-            encoder.finish().context("failed to finish compression")
+            Ok(sirocco::compress(Format::Zlib, self.0, data))
         }
     }
 }
 
-/// Enabled by the `web-libdeflate` feature: compresses noticeably better per CPU spent, at the
-/// price of needing a C compiler to build.
+/// Enabled by the `web-libdeflate` feature: compresses slightly better than sirocco at the default
+/// level, at the price of more CPU usage and needing a C compiler to build.
 #[cfg(feature = "web-libdeflate")]
 mod backend {
     use color_eyre::eyre::{self, Context};

@@ -48,32 +48,52 @@ Copying the framebuffer and pushing ~250 MB/s into the websocket is nearly free.
 miniz_oxide has no real "store" fast path - it still runs the whole deflate machinery and burns
 212% CPU to not compress anything, while libdeflate just copies the bytes.
 
+### sirocco
+
+sirocco was measured on 2026-12-29 with different canvases and newer versions, so these numbers are
+not comparable to the tables above. *Collage* mixes a photo, a dashboard screenshot and random
+pixels, *photo* is a single photo filling the canvas:
+
+| Canvas | Implementation | level 1 | level 2 | level 3 | level 6 | level 8 | level 9 |
+|---|---|---|---|---|---|---|---|
+| collage | sirocco | **83% / 533 Mbit/s** | 102% / 517 Mbit/s | 120% / 514 Mbit/s | 174% / 501 Mbit/s | – | 181% / 499 Mbit/s |
+| collage | flate2 / zlib-rs | 99% / 633 Mbit/s | 168% / 514 Mbit/s | 184% / 505 Mbit/s | – | – | – |
+| collage | libdeflate | 128% / 503 Mbit/s | – | – | 225% / 500 Mbit/s | 262% / 497 Mbit/s | – |
+| photo | sirocco | **129% / 1361 Mbit/s** | 198% / 1321 Mbit/s | 250% / 1315 Mbit/s | 392% / 1302 Mbit/s | – | 427% / 1301 Mbit/s |
+| photo | flate2 / zlib-rs | 257% / 1652 Mbit/s | 470% / 1308 Mbit/s | 528% / 1298 Mbit/s | – | – | – |
+| photo | libdeflate | 271% / 1299 Mbit/s | – | – | 485% / 1285 Mbit/s | 533% / 1284 Mbit/s | – |
+
+Every cell sustained the full 30 fps.
+
 ## Which one do I want?
 
-**zlib-rs is the default**, because the `web` feature is enabled by default and zlib-rs is pure
-Rust: breakwater stays buildable anywhere a Rust toolchain runs, with nothing to install. It is also
-the fastest of the zlib-compatible encoders we measured, beating the C library it was ported from
-(zlib-ng) at every level.
+**sirocco is the default.** At level 1 it needs less CPU *and* sends 16-18% less traffic than
+zlib-rs. It is pure Rust, which matters because the `web` feature is enabled by default: breakwater
+stays buildable anywhere a Rust toolchain runs, with nothing to install.
 
-**Build with `--features web-libdeflate` if you care about traffic or CPU.** libdeflate offers an
-operating point that zlib's level scale simply does not have: 663 Mbit/s at 169% CPU. To get the
-same traffic out of zlib-rs you need level 3, which costs 267% CPU. The price is a C compiler at
-build time - the library is vendored and built from source, so there is no system library to
-install.
+**Build with `--features web-libdeflate` if traffic matters more to you than CPU.** At level 1
+libdeflate sends about 5% less than sirocco, but needs 1.5x to 2x the CPU. Try sirocco at level 2
+first: it gets within 3% of libdeflate's traffic and is still cheaper. libdeflate also needs a C
+compiler at build time - the library is vendored and built from source, so there is no system
+library to install.
 
-Careful when switching: **the two level scales are not comparable.** At the default level 1 you get
-889 Mbit/s @ 132% CPU with zlib-rs, but 663 Mbit/s @ 169% CPU with libdeflate. Enabling
-`web-libdeflate` and keeping the level therefore *lowers* your traffic and *raises* your CPU - it is
-a better trade, not a strictly cheaper one. If you want to compare fairly, compare at equal traffic.
+Careful when comparing: **the level scales are not comparable.** sirocco and flate2 go up to 9,
+libdeflate up to 12, and the same level means a different trade-off for each of them. If you want to
+compare fairly, compare at equal traffic.
 
-The two we did *not* pick:
+The ones we did *not* pick:
+
+**flate2 / zlib-rs** is also pure Rust, but it sends the most traffic at level 1. To get down to
+about 514 Mbit/s on the collage it needs 168% CPU (level 2), sirocco 120% (level 3).
 
 **flate2 / zlib-ng** buys nothing over zlib-rs (it is the C library zlib-rs was ported from) while
 needing both a C compiler *and* cmake.
 
-**flate2 / miniz_oxide** is flate2's default backend, and dominated by both of our choices: it is
-slower than zlib-rs at every level, and libdeflate level 1 is cheaper *and* sends less than
-miniz_oxide level 1.
+**flate2 / miniz_oxide** is flate2's default backend. It is slower than zlib-rs at every level.
+
+**flate2 / sirocco** performs the same as using sirocco directly, but does not work in our default
+build: flate2 prefers miniz_oxide as soon as any crate in the dependency tree enables it, and egui
+does.
 
 ## How this was measured
 
@@ -89,5 +109,16 @@ miniz_oxide level 1.
   *after* the CPU window so it cannot disturb it.
 - Versions: libdeflater 1.25.2, flate2 1.1.9, miniz_oxide 0.8.9, zlib-rs 0.6.7, libz-ng-sys 1.1.29.
 - Hardware: AMD Ryzen AI 9 HX 370 laptop (24 threads).
+
+The sirocco table was measured the same way, except for:
+
+- The *photo* canvas is `docs/images/breakwater.png`, scaled to 1920x1080. The *collage* has the same
+  photo and `docs/images/Screenshot_20220210_215752.png` in their original size, plus 400x300 random
+  pixels.
+- The viewer was a script that reads the websocket and discards the frames. It also decompressed
+  some frames of every run and compared them with the canvas.
+- Each cell is the median of two runs, with a CPU window of 1 second (photo) or 2 seconds (collage).
+  The traffic is the size of a frame times 30 fps.
+- Versions: sirocco 0.4.3, flate2 1.2.0, zlib-rs 0.6.10, libdeflater 1.27.1.
 
 [`DecompressionStream`]: https://developer.mozilla.org/en-US/docs/Web/API/DecompressionStream

@@ -14,6 +14,12 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Rewrite the canvas rendering of the `egui` sink: it now displays the canvas as an egui texture instead of using a custom renderer ([#106]).
+- The `web` sink compresses its frames with [sirocco](https://crates.io/crates/sirocco) instead of zlib-rs.
+  At the default compression level it sends 16-18% less traffic per viewer and needs 16-50% less CPU, depending on the canvas.
+  Builds with the `web-libdeflate` feature still use libdeflate.
+- BREAKING: The Docker image compresses the frames of the `web` sink with sirocco instead of libdeflate.
+  At the default compression level it needs 35-52% less CPU, but sends 5-6% more traffic per viewer.
+  `--web-frame-compression-level` only accepts levels up to 9 instead of 12, so breakwater refuses to start with a higher one.
 
 ### Fixed
 
