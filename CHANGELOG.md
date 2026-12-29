@@ -18,7 +18,7 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - Keep accepting new connections when a client resets its connection right after connecting ([#119]).
-  Previously, a single such client stopped breakwater from accepting any new connections until it was restarted, and no error was logged.
+  Previously, a single such client stopped breakwater from accepting any new connections until it was restarted.
 
 [#119]: https://github.com/sbernauer/breakwater/pull/119
 
