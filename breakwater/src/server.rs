@@ -108,7 +108,8 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                 // If you connect via IPv4 you often show up as embedded inside an IPv6 address
                 // Extracting the embedded information here, so we get the real (TM) address
                 Ok(addr) => addr.ip().to_canonical(),
-                // E.g. the client already reset the connection, so there is nothing left to serve.
+                // E.g. the client already reset the connection. There is nothing left to shut down, and
+                // dropping `stream` closes the socket.
                 Err(err) => {
                     tracing::error!(
                         ?err,
