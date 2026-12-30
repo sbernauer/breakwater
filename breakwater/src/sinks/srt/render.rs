@@ -1,10 +1,11 @@
+use breakwater_egui_overlay::OverlayTarget;
 use color_eyre::eyre;
 use eframe::{egui_wgpu, wgpu};
 use egui::{Pos2, Rect, Vec2};
 
-use super::{Output, UiOverlay, ViewportConfig, media::Pipeline};
+use super::{Output, UiOverlay, media::Pipeline};
 use crate::{
-    sinks::egui::view::{draw_canvas, upload_canvas},
+    sinks::egui::view::{draw_canvas, overlay_frame, upload_canvas},
     statistics::StatisticsInformationEvent,
 };
 
@@ -15,7 +16,7 @@ pub(super) struct Compositor<'a> {
     texture_id: egui::TextureId,
     size: [u32; 2],
     overlay: &'a UiOverlay,
-    outputs: &'a [Output],
+    targets: Vec<OverlayTarget>,
     endpoints: &'a [String],
     fps: u32,
     pub pipeline: Pipeline,
@@ -26,7 +27,7 @@ impl<'a> Compositor<'a> {
         pipeline: Pipeline,
         size: [u32; 2],
         overlay: &'a UiOverlay,
-        outputs: &'a [Output],
+        outputs: &[Output],
         endpoints: &'a [String],
         fps: u32,
     ) -> Self {
@@ -60,7 +61,7 @@ impl<'a> Compositor<'a> {
             texture_id,
             size,
             overlay,
-            outputs,
+            targets: overlay_targets(outputs),
             endpoints,
             fps,
             pipeline,
@@ -78,30 +79,19 @@ impl<'a> Compositor<'a> {
         let queue = &pipeline.queue;
         upload_canvas(queue, &self.canvas, pixels);
         let [w, h] = self.size;
+        let canvas_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(w as f32, h as f32));
         let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                Pos2::ZERO,
-                Vec2::new(w as f32, h as f32),
-            )),
+            screen_rect: Some(canvas_rect),
             time: Some(tick as f64 / f64::from(self.fps)),
             predicted_dt: 1.0 / self.fps as f32,
             max_texture_side: Some(device.limits().max_texture_dimension_2d as usize),
             ..Default::default()
         };
+        let frame = overlay_frame(&self.targets, self.endpoints, stats);
         let mut output = self.ctx.run_ui(input, |root| {
             let ctx = root.ctx();
-            draw_canvas(
-                ctx,
-                self.texture_id,
-                self.canvas.size(),
-                ViewportConfig {
-                    x: 0,
-                    y: 0,
-                    width: w as usize,
-                    height: h as usize,
-                },
-            );
-            draw_overlay(self.overlay, ctx, self.outputs, self.endpoints, stats);
+            draw_canvas(ctx, self.texture_id, self.canvas.size(), canvas_rect);
+            self.overlay.draw_ui(ctx, &frame);
         });
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: self.size,
@@ -141,42 +131,19 @@ impl<'a> Compositor<'a> {
     }
 }
 
-fn draw_overlay(
-    overlay: &UiOverlay,
-    ctx: &egui::Context,
-    outputs: &[Output],
-    endpoints: &[String],
-    stats: &StatisticsInformationEvent,
-) {
-    if matches!(overlay, UiOverlay::BuiltIn) {
-        for (index, output) in outputs.iter().enumerate() {
-            let r = output.rect;
-            let rect = Rect::from_min_size(
-                Pos2::new(r.x as f32, r.y as f32),
-                Vec2::new(r.width as f32, r.height as f32),
-            );
-            breakwater_egui_overlay::draw_stats(
-                ctx,
-                Some((index, rect)),
-                endpoints,
-                stats.connections,
-                stats.ips_v6,
-                stats.ips_v4,
-                stats.bytes_per_s,
-            );
-        }
-    } else {
-        // Plugins own the whole canvas and may keep animation state between calls.
-        overlay.draw_ui(
-            0,
-            ctx,
-            endpoints,
-            stats.connections,
-            stats.ips_v6,
-            stats.ips_v4,
-            stats.bytes_per_s,
-        );
-    }
+fn overlay_targets(outputs: &[Output]) -> Vec<OverlayTarget> {
+    outputs
+        .iter()
+        .enumerate()
+        .map(|(index, output)| {
+            let rect = output.rect.egui_rect();
+            OverlayTarget {
+                index,
+                source: rect,
+                destination: rect,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -186,10 +153,16 @@ mod tests {
     #[test]
     fn built_in_endpoint_has_the_same_position_in_every_crop() {
         let ctx = egui::Context::default();
+        // Include a crop smaller than egui's initial area size (600×400).
         let outputs: Vec<Output> = (0..6)
-            .map(|i| format!("node{i}=0x{},1920x1080", i * 1080).parse().unwrap())
+            .map(|i| {
+                let size = if i == 5 { "640x360" } else { "1920x1080" };
+                format!("node{i}=0x{},{size}", i * 1080).parse().unwrap()
+            })
             .collect();
         let endpoints = ["flood.c3pixelflut.de:1337".to_owned()];
+        let targets = overlay_targets(&outputs);
+        let frame = overlay_frame(&targets, &endpoints, &StatisticsInformationEvent::default());
         let draw = |time| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -197,15 +170,7 @@ mod tests {
                     time: Some(time),
                     ..Default::default()
                 },
-                |ui| {
-                    draw_overlay(
-                        &UiOverlay::BuiltIn,
-                        ui.ctx(),
-                        &outputs,
-                        &endpoints,
-                        &StatisticsInformationEvent::default(),
-                    );
-                },
+                |ui| UiOverlay::BuiltIn.draw_ui(ui.ctx(), &frame),
             );
             output.textures_delta.clear();
             output.shapes
@@ -222,7 +187,10 @@ mod tests {
             })
             .collect();
         assert_eq!(positions.len(), outputs.len());
-        for output in outputs {
+        for (index, output) in outputs.iter().enumerate() {
+            assert_eq!(targets[index].index, index);
+            assert_eq!(targets[index].source, output.rect.egui_rect());
+            assert_eq!(targets[index].destination, targets[index].source);
             assert!(positions.contains(&(positions[0] + Vec2::new(0.0, output.rect.y as f32))));
         }
     }

@@ -1,9 +1,41 @@
-# How to build a custom overlay for breakwater
+# Custom egui overlays for Breakwater
+
+The native `egui` and headless `srt` sinks call the same `draw_ui` function once per
+egui pass on the main thread. Each call receives a borrowed `OverlayFrame` with
+the targets to draw, advertised endpoints, and the latest traffic statistics.
+egui may repeat a layout pass. Use `ctx.input(|i| i.time)` for animation timing.
+
+**Breaking change:** Update old `draw_ui` functions to the signature below and
+rebuild the plugin and server together. The loader checks only the Rust compiler
+and Breakwater versions. An older plugin with matching version strings can still
+have an incompatible callback and crash the process. Use the same source revision,
+egui dependencies, and build profile for both.
+
+## Coordinates and targets
+
+Each `OverlayTarget` describes one configured rectangle:
+
+| Field | Meaning |
+|---|---|
+| `index` | Zero-based position in command-line order, stable across passes. Use it for widget and layer IDs. |
+| `source` | Rectangle in original canvas pixels. `source.min` is the Pixelflut `OFFSET`. |
+| `destination` | Rectangle to paint into, in egui points. Clip to this rectangle. |
+
+Each native window gets **one target**. Its destination is the displayed canvas
+region, excluding any letterboxing. The first entry in the slice can therefore
+have a nonzero index. Use `target.index == 0` for first-window-only content.
+
+SRT gets **all targets together** on one offscreen canvas. Each destination
+equals its source at one pixel per point. Encoding crops the canvas after the
+overlay is drawn, so overlapping outputs share any pixels in their intersection.
 
 ## Create a new project that compiles to a dynamic library
 
+From the directory containing your `breakwater` checkout:
+
 ```bash
 cargo init --lib my-awesome-overlay
+cd my-awesome-overlay
 ```
 
 `Cargo.toml`
@@ -14,104 +46,85 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-breakwater-egui-overlay = { git = "https://github.com/sbernauer/breakwater" }
+breakwater-egui-overlay = { path = "../breakwater/breakwater-egui-overlay" }
 
 [lib]
-crate-type = ["dylib"]
+crate-type = ["cdylib"]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
 ```
 
-## Add Boilerplate
-
-### Export a function that exposes some version information for version checks
+## Implement the plugin in `src/lib.rs`
 
 ```rust
+use breakwater_egui_overlay::{DEFAULT_OVERLAY, DynamicOverlay, OverlayFrame, VERSIONS, Versions, egui};
+
 #[unsafe(no_mangle)]
-pub extern "C" fn versions() -> breakwater_egui_overlay::Versions {
-    breakwater_egui_overlay::VERSIONS
+pub extern "C" fn versions() -> Versions {
+    VERSIONS
 }
-```
 
-### (Optional) Create function that breakwater will call for setup and teardown
-
-```rust
-static NEW_FN: breakwater_egui_overlay::New = ui_new as _;
-extern "C" fn ui_new(data: *mut std::ffi::c_void) {
-    // data points to custum your data
-
-    println!("Hello breakwater");
-}
-static DROP_FN: breakwater_egui_overlay::Drop = drop as _;
-extern "C" fn drop(data: *mut std::ffi::c_void) {
-    // data points to custum your data
-    
-    println!("Goodbye breakwater");
-}
-```
-
-### Put everything together
-
-```rust
-pub const OVERLAY: DynamicOverlay = DynamicOverlay {
-    // you may use this pointer for custom data.
-    // breakwater will pass this pointer to all calls.
-    data: std::ptr::null_mut(),
-
-    // add your setup function here other wise `std::ptr::null()`
-    new: &raw const NEW_FN,
-
-    // add your draw_ui function here. THIS IS REQUIRED!
-    draw_ui: draw_ui as _,
-    
-    // add your teradown function here other wise `std::ptr::null()`
-    drop: &raw const DROP_FN,
-};
-
-// expose your overlay
 #[unsafe(no_mangle)]
-#[allow(improper_ctypes_definitions)]
-pub extern "C" fn new() -> breakwater_egui_overlay::DynamicOverlay {
-    OVERLAY
+pub extern "C" fn new() -> DynamicOverlay {
+    DynamicOverlay { draw_ui, ..DEFAULT_OVERLAY }
 }
-```
 
-## Implement your `draw_ui` function
-
-```rust
-#[allow(improper_ctypes_definitions)]
 extern "C" fn draw_ui(
     _: *mut std::ffi::c_void,
-    viewport_idx: u32,
     ctx: &egui::Context,
-    _advertised_endpoints: &[String],
-    connections: u32,
-    ips_v6: u32,
-    ips_v4: u32,
-    bytes_per_s: u64,
-) { 
-  // your fancy egui widgets go here
+    frame: &OverlayFrame<'_>,
+) {
+    let address = frame.advertised_endpoints.join("\n");
+    for target in frame.targets {
+        let layer = egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique(("address", target.index)),
+        );
+        let painter = egui::Painter::new(ctx.clone(), layer, target.destination);
+        painter.text(
+            target.destination.left_top() + egui::vec2(20.0, 20.0),
+            egui::Align2::LEFT_TOP,
+            format!("{address}\n{} connections", frame.connections),
+            egui::FontId::monospace(24.0),
+            egui::Color32::WHITE,
+        );
+    }
 }
+```
+
+The other statistics are `frame.ips_v6`, `frame.ips_v4` (distinct connected
+addresses), and `frame.bytes_per_s` (incoming bytes per second).
+
+### Optional setup and teardown
+
+`DynamicOverlay::data` is passed to every callback. For a stateful overlay, set
+`new` and `drop` to pointers to static function pointers in the returned
+`DynamicOverlay`. Breakwater calls them once on load and before unloading the
+library, respectively. Leave unused hooks null as in `DEFAULT_OVERLAY`.
+
+```rust
+static SETUP: breakwater_egui_overlay::New = setup;
+static TEARDOWN: breakwater_egui_overlay::Drop = teardown;
+
+extern "C" fn setup(data: *mut std::ffi::c_void) { /* initialize state */ }
+extern "C" fn teardown(data: *mut std::ffi::c_void) { /* release state */ }
+
+// In new(): DynamicOverlay { data, new: &raw const SETUP, drop: &raw const TEARDOWN, draw_ui }
 ```
 
 ## Compile and use
 
-Compile your overlay
+For a release build on Linux:
 
 ```bash
-cargo build
 cargo build --release
-# find your overlay in ./target/{debug,release}/my-awesome-overlay.so
+../breakwater/target/release/breakwater --enable-sink egui --egui-ui ./target/release/libmy_awesome_overlay.so
 ```
 
-Use it with breakwater
-
-```bash
-breakwater --enable-sink egui --egui-ui path/to/your/overlay.so
-```
-
-For the [headless SRT sink](../README.md#srt), add `--srt-ui path/to/your/overlay.so` to your SRT command. Draw on the full canvas at viewport index 0. The output rectangles are cut after the overlay is drawn.
-
-**Note**: It is important that you match the compiler version and configuration between breakwater and your overlay.
-That includes that you only use the `--release` version of breakwater with the `--release` version of your overlay.
+For the [headless SRT sink](../README.md#srt), add
+`--srt-ui ./target/release/libmy_awesome_overlay.so` to your SRT command.
 
 ## Examples
 

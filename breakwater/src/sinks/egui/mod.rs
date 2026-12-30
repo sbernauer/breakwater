@@ -44,6 +44,15 @@ pub struct ViewportConfig {
     pub height: usize,
 }
 
+impl ViewportConfig {
+    pub(super) fn egui_rect(self) -> egui::Rect {
+        egui::Rect::from_min_size(
+            egui::pos2(self.x as f32, self.y as f32),
+            egui::vec2(self.width as f32, self.height as f32),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct InvalidViewportConfig;
 impl Display for InvalidViewportConfig {

@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- BREAKING: The `egui` and `srt` overlay callbacks now take an `OverlayFrame` with source and destination rectangles for each target. [Update and rebuild custom overlays](docs/custom-overlay.md) with the server. The built-in overlay now appears on every native viewport.
 - Rewrite the canvas rendering of the `egui` sink: it now displays the canvas as an egui texture instead of using a custom renderer ([#106]).
 
 ## [0.23.0] - 2026-11-02

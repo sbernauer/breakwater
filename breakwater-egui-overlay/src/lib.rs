@@ -63,19 +63,32 @@ impl PartialEq for Versions {
     }
 }
 
+/// One configured viewport or stream, in configuration order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayTarget {
+    /// Zero-based index across all targets, including those in other windows.
+    pub index: usize,
+    /// Region of the original canvas in pixels.
+    pub source: egui::Rect,
+    /// Where that region is painted in egui points, excluding letterboxing.
+    pub destination: egui::Rect,
+}
+
+/// Inputs borrowed for one egui pass. A frame can require multiple layout passes.
+pub struct OverlayFrame<'a> {
+    /// One target for the current native window, or all crops for the SRT canvas.
+    pub targets: &'a [OverlayTarget],
+    pub advertised_endpoints: &'a [String],
+    pub connections: u32,
+    pub ips_v6: u32,
+    pub ips_v4: u32,
+    pub bytes_per_s: u64,
+}
+
 pub type New = extern "C" fn(*mut std::ffi::c_void);
 pub type Drop = extern "C" fn(*mut std::ffi::c_void);
-#[allow(improper_ctypes_definitions)] // only called from rust
-pub type DrawUi = extern "C" fn(
-    data: *mut std::ffi::c_void,
-    viewport_idx: u32,
-    ctx: &egui::Context,
-    advertised_endpoints: &[String],
-    connections: u32,
-    ips_v6: u32,
-    ips_v4: u32,
-    bytes_per_s: u64,
-);
+pub type DrawUi =
+    extern "C" fn(data: *mut std::ffi::c_void, ctx: &egui::Context, frame: &OverlayFrame<'_>);
 
 #[repr(C)]
 pub struct DynamicOverlay {
@@ -103,47 +116,24 @@ mod colors {
 pub const DEFAULT_OVERLAY: DynamicOverlay = DynamicOverlay {
     data: std::ptr::null_mut(),
     new: std::ptr::null(),
-    draw_ui: draw_ui as _,
+    draw_ui,
     drop: std::ptr::null(),
 };
 
-#[allow(improper_ctypes_definitions)]
-extern "C" fn draw_ui(
-    _: *mut std::ffi::c_void,
-    viewport_idx: u32,
-    ctx: &egui::Context,
-    advertised_endpoints: &[String],
-    connections: u32,
-    ips_v6: u32,
-    ips_v4: u32,
-    bytes_per_s: u64,
-) {
-    // only display on first viewport
-    if viewport_idx > 0 {
+extern "C" fn draw_ui(_: *mut std::ffi::c_void, ctx: &egui::Context, frame: &OverlayFrame<'_>) {
+    for target in frame.targets {
+        draw_stats(ctx, target, frame);
+    }
+}
+
+fn draw_stats(ctx: &egui::Context, target: &OverlayTarget, frame: &OverlayFrame<'_>) {
+    // Keep the inset even when egui's initial size estimate exceeds the crop.
+    let origin = target.destination.min + egui::vec2(20.0, 20.0);
+    let bounds = egui::Rect::from_min_max(origin, target.destination.max);
+    if !bounds.is_positive() {
         return;
     }
 
-    draw_stats(
-        ctx,
-        None,
-        advertised_endpoints,
-        connections,
-        ips_v6,
-        ips_v4,
-        bytes_per_s,
-    );
-}
-
-/// Draw the built-in overlay in a movable window or at a fixed offset in a canvas crop.
-pub fn draw_stats(
-    ctx: &egui::Context,
-    crop: Option<(usize, egui::Rect)>,
-    advertised_endpoints: &[String],
-    connections: u32,
-    ips_v6: u32,
-    ips_v4: u32,
-    bytes_per_s: u64,
-) {
     let stats_frame = egui::Frame {
         fill: COLOR_BACKGROUND.gamma_multiply(0.7),
         stroke: egui::Stroke::new(1.0_f32, COLOR_PRIMARY),
@@ -153,17 +143,10 @@ pub fn draw_stats(
         outer_margin: Margin::same(12),
     };
 
-    let id = egui::Id::unique("overlay_area");
-    let offset = egui::vec2(20.0, 20.0);
-    let area = match crop {
-        Some((index, rect)) => egui::Area::new(id.with(index))
-            .fixed_pos(rect.min + offset)
-            .constrain_to(rect)
-            .constrain(false),
-        None => egui::Area::new(id)
-            .movable(true)
-            .default_pos(offset.to_pos2()),
-    };
+    let area = egui::Area::new(egui::Id::unique(("overlay_area", target.index)))
+        .default_pos(origin)
+        .constrain_to(bounds)
+        .movable(true);
     area.show(ctx, |ui| {
         stats_frame.show(ui, |ui| {
             ui.label(
@@ -174,7 +157,7 @@ pub fn draw_stats(
             ui.separator();
 
             egui::Grid::new(egui::Id::unique("stats_header_grid")).show(ui, |ui| {
-                for ep in advertised_endpoints {
+                for ep in frame.advertised_endpoints {
                     ui.label(
                         egui::RichText::new(ep)
                             .color(COLOR_HIGHLIGHT)
@@ -193,7 +176,7 @@ pub fn draw_stats(
                         .size(24.0),
                 );
                 ui.label(
-                    egui::RichText::new(format!("{connections}"))
+                    egui::RichText::new(frame.connections.to_string())
                         .color(COLOR_HIGHLIGHT)
                         .size(24.0)
                         .strong(),
@@ -204,7 +187,7 @@ pub fn draw_stats(
                         .size(24.0),
                 );
                 ui.label(
-                    egui::RichText::new(format!("{ips_v6}"))
+                    egui::RichText::new(frame.ips_v6.to_string())
                         .color(COLOR_HIGHLIGHT)
                         .size(24.0)
                         .strong(),
@@ -217,8 +200,8 @@ pub fn draw_stats(
                 );
                 ui.label(
                     egui::RichText::new(format!(
-                        "{:.2} GBit/s       ",
-                        (bytes_per_s * 8) as f32 / 1024.0 / 1024.0 / 1024.0
+                        "{:.2} Gbit/s       ",
+                        frame.bytes_per_s as f64 * 8.0 / 1e9
                     ))
                     .color(COLOR_HIGHLIGHT)
                     .size(24.0)
@@ -230,7 +213,7 @@ pub fn draw_stats(
                         .size(24.0),
                 );
                 ui.label(
-                    egui::RichText::new(format!("{ips_v4}"))
+                    egui::RichText::new(frame.ips_v4.to_string())
                         .color(COLOR_HIGHLIGHT)
                         .size(24.0)
                         .strong(),

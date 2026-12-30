@@ -213,7 +213,7 @@ Disclaimer: This project is not in any way affiliated with NDI® or NewTek/Vizrt
 
 ## SRT
 
-The `srt` sink renders the full canvas once, then encodes each named rectangle as a separate video-only MPEG-TS stream. It runs without a display server. The built-in overlay starts 20 pixels from the top left of each crop and shows the addresses selected by `--advertised-endpoint`. Use `--srt-ui path/to/overlay.so` for a [custom overlay](docs/custom-overlay.md); it sees the whole canvas as viewport 0 at one pixel per point. The `srt` and native `egui` sinks both need the main thread and cannot run together.
+The `srt` sink renders the full canvas once, then encodes each named rectangle as a separate video-only MPEG-TS stream. It runs without a display server. The built-in overlay starts 20 pixels from the top left of each crop and shows the addresses selected by `--advertised-endpoint`. Use `--srt-ui path/to/overlay.so` for a [custom overlay](docs/custom-overlay.md); it receives all configured crops in one `OverlayFrame` per egui pass. The `srt` and native `egui` sinks both need the main thread and cannot run together.
 
 Build on Linux with a C compiler, `pkg-config`, Vulkan headers and loader, libsrt 1.5 with encryption, and FFmpeg 9.1 development libraries (`libavutil`, `libavfilter`, `libavcodec`, `libavformat`). The default Docker image does not include this feature. Use a Vulkan 1.3 GPU and driver with at least one of these paths:
 
@@ -243,7 +243,7 @@ Receivers connect in **caller** mode to the same UDP port (`--srt-listen-address
 
 On a host with a GPU capable of six 1080p50 encodes and `ffprobe` built with SRT, run `cargo test -p breakwater --features srt --test srt -- --ignored` to check frame cadence, matching timestamps on two encrypted streams and a reconnect.
 
-## Custom overlay for the egui native display
+## Custom overlays for egui and SRT
 
 See this [guide](docs/custom-overlay.md).
 

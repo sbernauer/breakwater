@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use breakwater_egui_overlay::{DynamicOverlay, Versions};
+use breakwater_egui_overlay::{DEFAULT_OVERLAY, DynamicOverlay, OverlayFrame, Versions};
 use color_eyre::eyre::{self, Context};
 use tracing::instrument;
 
@@ -30,43 +30,12 @@ impl UiOverlay {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw_ui(
-        &self,
-        viewport_idx: u32,
-        ctx: &egui::Context,
-        advertised_endpoints: &[String],
-        connections: u32,
-        ips_v6: u32,
-        ips_v4: u32,
-        bytes_per_s: u64,
-    ) {
-        match self {
-            UiOverlay::BuiltIn => {
-                (breakwater_egui_overlay::DEFAULT_OVERLAY.draw_ui)(
-                    breakwater_egui_overlay::DEFAULT_OVERLAY.data,
-                    viewport_idx,
-                    ctx,
-                    advertised_endpoints,
-                    connections,
-                    ips_v6,
-                    ips_v4,
-                    bytes_per_s,
-                );
-            }
-            UiOverlay::Dynamic { overlay, .. } => {
-                (overlay.draw_ui)(
-                    overlay.data,
-                    viewport_idx,
-                    ctx,
-                    advertised_endpoints,
-                    connections,
-                    ips_v6,
-                    ips_v4,
-                    bytes_per_s,
-                );
-            }
-        }
+    pub fn draw_ui(&self, ctx: &egui::Context, frame: &OverlayFrame<'_>) {
+        let overlay = match self {
+            Self::BuiltIn => &DEFAULT_OVERLAY,
+            Self::Dynamic { overlay, .. } => overlay,
+        };
+        (overlay.draw_ui)(overlay.data, ctx, frame);
     }
 }
 
@@ -89,7 +58,7 @@ pub fn load_and_check(dylib_path: impl AsRef<Path> + std::fmt::Debug) -> eyre::R
     unsafe {
         let dylib = libloading::Library::new(dylib_path.as_ref().as_os_str())
             .context("failed to load dynamic library")?;
-        let dylib_versions: libloading::Symbol<fn() -> Versions> = dylib
+        let dylib_versions: libloading::Symbol<extern "C" fn() -> Versions> = dylib
             .get(b"versions")
             .context("failed to locate 'versions()' function")?;
 
@@ -103,7 +72,7 @@ pub fn load_and_check(dylib_path: impl AsRef<Path> + std::fmt::Debug) -> eyre::R
             eyre::bail!("dynamic overlay version check failed");
         }
 
-        let dylib_new: libloading::Symbol<fn() -> DynamicOverlay> = dylib
+        let dylib_new: libloading::Symbol<extern "C" fn() -> DynamicOverlay> = dylib
             .get(b"new")
             .context("failed to locate 'new()' function")?;
 
