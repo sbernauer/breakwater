@@ -864,6 +864,7 @@ version = "0.23.0"
 dependencies = [
  "eframe",
  "egui",
+ "image",
 ]
 
 [[package]]

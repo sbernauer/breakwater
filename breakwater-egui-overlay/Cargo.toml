@@ -11,5 +11,14 @@ repository.workspace = true
 eframe = { workspace = true, features = [] }
 egui = { workspace = true, features = [] }
 
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[[example]]
+name = "overlay_40c3"
+path = "examples/40c3/overlay.rs"
+crate-type = ["cdylib"]
+test = true
+
 [lints]
 workspace = true

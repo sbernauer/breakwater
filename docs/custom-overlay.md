@@ -126,7 +126,40 @@ cargo build --release
 For the [headless SRT sink](../README.md#srt), add
 `--srt-ui ./target/release/libmy_awesome_overlay.so` to your SRT command.
 
-## Examples
+## 40C3 Blinkenheart
+
+![Sample projector at offset 0 2160 with a half-full heart at 20 Gbit/s](images/40c3-blinkenheart.png)
+
+From the workspace root, build the [40C3 plugin](../breakwater-egui-overlay/examples/40c3/overlay.rs)
+together with Breakwater. On Linux:
+
+```sh
+cargo build --release -p breakwater --bin breakwater -p breakwater-egui-overlay --example overlay_40c3
+target/release/breakwater --enable-sink egui --width 1920 --height 1080 \
+  --egui-ui ./target/release/examples/liboverlay_40c3.so \
+  --listener-address '[::]:1337' --advertised-endpoint flood.c3pixelflut.de:1337
+```
+
+Replace the example address with your public endpoint. For [SRT](../README.md#srt),
+add `--features breakwater/srt` to the build and pass
+`--srt-ui ./target/release/examples/liboverlay_40c3.so` to the server.
+
+Each projector shows its `OFFSET x y` at top left, the advertised address at top
+center, and the traffic card at bottom right. The heart fills up to 40 Gbit/s;
+the numeric rate continues above that. The counters show distinct connected IPv6
+addresses and total active connections. Both sinks subdivide a target into
+1920×1080 projectors when its source is an exact grid of those tiles. Other
+source sizes get a single readout fitted to the destination.
+
+Set `FLAG_POLICY` in the server environment and restart to display the
+[national flags notice](images/40c3-flag-policy.png) on the top-left projector
+of target 0, at (20, 100) in the HD layout. Any value enables it. Unset the
+variable and restart to hide it.
+
+The heart is from the [40C3 design package](https://events.ccc.de/congress/2026/infos/styleguide/)
+(CC0). Jersey 10 and Hack Bold are bundled with their licenses; egui provides Hack Regular.
+
+## Other examples
 
 - [38c3 overlay](https://github.com/bits0rcerer/breakwater-38c3-overlay)
   - you can use this as a template and customize it to your needs
