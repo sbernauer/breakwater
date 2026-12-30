@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep running when the statistics can't be saved, e.g. because the disk is full ([#123]).
+  Previously, a single failed save made breakwater drop all connections until it was restarted.
+
+[#123]: https://github.com/sbernauer/breakwater/pull/123
+
 ## [0.24.0] - 2026-12-29
 
 ### Added

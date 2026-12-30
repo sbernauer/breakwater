@@ -211,8 +211,12 @@ impl Statistics {
                 // Cancellation safety: This method is cancellation safe. If tick is used as the branch in a tokio::select!
                 // and another branch completes first, then no tick has been consumed.
                 _ = stats_save.tick() => {
-                    if let Some(save_file) = &save_file {
-                        statistics_information_event.save_to_file(save_file)?;
+                    // Don't stop because of e.g. a full disk: All connections send us their statistics,
+                    // so they would fail as well.
+                    if let Some(save_file) = &save_file
+                        && let Err(err) = statistics_information_event.save_to_file(save_file)
+                    {
+                        tracing::error!(?err, "failed to save statistics, retrying at the next interval");
                     }
                 },
             };
@@ -300,5 +304,30 @@ impl Statistics {
                 .collect(),
             statistic_events,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn keeps_running_if_saving_fails() {
+        // The senders and receivers need to stay alive, otherwise `run` stops as well
+        let (_statistics_tx, statistics_rx) = mpsc::channel(1);
+        let (statistics_information_tx, _statistics_information_rx) = broadcast::channel(1);
+        let mut statistics = Statistics::new(
+            statistics_rx,
+            statistics_information_tx,
+            StatisticsSaveMode::Enabled {
+                save_file: "/this/directory/does/not/exist/statistics.json".to_string(),
+                interval: Duration::from_millis(1),
+            },
+        )
+        .expect("a missing save file is not an error");
+
+        // `run` only returns if it stops, so hitting the timeout means that it's still running
+        let result = tokio::time::timeout(Duration::from_millis(100), statistics.run()).await;
+        assert!(result.is_err(), "statistics stopped: {result:?}");
     }
 }
