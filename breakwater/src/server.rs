@@ -33,6 +33,12 @@ const CONNECTION_DENIED_TEXT: &[u8] = b"Connection denied as connection limit is
 // Every client connection spawns a new thread, so we need to limit the number of stat events we send
 const STATISTICS_REPORT_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long to wait after a new connection could not be accepted.
+///
+/// If e.g. all file descriptors are in use, the connection stays in the queue and accepting it fails
+/// again immediately. Without waiting this would use a whole CPU core and flood the logs.
+const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);
+
 pub struct Server<FB: FrameBuffer> {
     incoming_connections: SelectAll<TcpListenerStream>,
     fb: Arc<FB>,
@@ -89,6 +95,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                 Ok(connection) => connection,
                 Err(err) => {
                     tracing::error!(?err, "failed to accept new client connection");
+                    tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
                     continue;
                 }
             };
