@@ -8,8 +8,11 @@ All notable changes to this project will be documented in this file.
 
 - Keep running when the statistics can't be saved, e.g. because the disk is full ([#123]).
   Previously, a single failed save made breakwater drop all connections until it was restarted.
+- Release the connection when a client disconnects without reading our response ([#124]).
+  Previously, it counted towards `--connections-per-ip` and the connections in the statistics until breakwater was restarted.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
+[#124]: https://github.com/sbernauer/breakwater/pull/124
 
 ## [0.24.0] - 2026-12-29
 

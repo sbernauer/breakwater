@@ -278,10 +278,10 @@ pub async fn handle_connection(
                 parser.parse(&buffer[..data_end + parser_lookahead], &mut response_buf);
 
             if !response_buf.is_empty() {
-                stream
-                    .write_all(&response_buf)
-                    .await
-                    .context(STATISTICS_SEND_ERR)?;
+                // The client disconnected. Don't return here, as we still need to clean up the connection.
+                if stream.write_all(&response_buf).await.is_err() {
+                    break;
+                }
                 response_buf.clear();
             }
 

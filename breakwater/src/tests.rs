@@ -11,7 +11,7 @@ use breakwater_parser::{
     RefactoredParser, SharedMemoryFrameBuffer, SimdParser,
 };
 use rstest::{fixture, rstest};
-use tokio::sync::mpsc;
+use tokio::{io::AsyncWriteExt, sync::mpsc};
 
 use crate::{
     cli_args::DEFAULT_NETWORK_BUFFER_SIZE, server::handle_connection, statistics::StatisticsEvent,
@@ -466,6 +466,52 @@ async fn test_binary_sync_pixels_larger_than_buffer<FB: OriginalParserFrameBuffe
     .await;
 
     assert_eq!(expected, stream.get_output());
+}
+
+/// A client that disconnects without reading our response must not occupy one of the
+/// `--connections-per-ip` forever, and also not be counted as connected in the statistics.
+#[rstest]
+#[tokio::test]
+async fn test_client_disconnects_before_response(
+    ip: IpAddr,
+    fb: Arc<SharedMemoryFrameBuffer>,
+    statistics_channel: (
+        mpsc::Sender<StatisticsEvent>,
+        mpsc::Receiver<StatisticsEvent>,
+    ),
+) {
+    let (statistics_tx, mut statistics_rx) = statistics_channel;
+    let (connection_dropped_tx, mut connection_dropped_rx) = mpsc::unbounded_channel();
+
+    // The server can still read the request, but writing the response fails
+    let (mut client, stream) = tokio::io::duplex(64);
+    client
+        .write_all(b"PX 0 0\n")
+        .await
+        .expect("the request fits into the buffer");
+    drop(client);
+
+    handle_connection(
+        stream,
+        ip,
+        OriginalParser::new(fb),
+        statistics_tx,
+        DEFAULT_NETWORK_BUFFER_SIZE,
+        Some(connection_dropped_tx),
+    )
+    .await
+    .expect("a disconnected client is not an error");
+
+    assert_eq!(connection_dropped_rx.recv().await, Some(ip));
+
+    let mut last_event = None;
+    while let Some(event) = statistics_rx.recv().await {
+        last_event = Some(event);
+    }
+    assert!(
+        matches!(last_event, Some(StatisticsEvent::ConnectionClosed { .. })),
+        "last event was {last_event:?}"
+    );
 }
 
 async fn assert_returns(parser: ParserImplementation, input: &[u8], expected: &str) {
