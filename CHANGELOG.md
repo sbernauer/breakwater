@@ -8,26 +8,33 @@ All notable changes to this project will be documented in this file.
 
 - Keep running when the statistics can't be saved, e.g. because the disk is full ([#123]).
   Previously, a single failed save made breakwater drop all connections until it was restarted.
-- Reject invalid values for `--fps`, such as `0` ([#131]).
-  Previously, e.g. the web sink panicked.
-- Wait 100 ms after failing to accept a connection, e.g. because all file descriptors are in use ([#125]).
-  Previously, breakwater retried in a busy loop, which used a whole CPU core and flooded the logs.
 - Release the connection when a client disconnects without reading our response ([#124]).
   Previously, it counted towards `--connections-per-ip` and the connections in the statistics until breakwater was restarted.
-- Record and stream videos at the right speed when using the ffmpeg sink, and respect `--fps` ([#129]).
-  Previously, they were about 17% too slow, and ffmpeg always got 30 frames per second.
+- Wait 100 ms after failing to accept a connection, e.g. because all file descriptors are in use ([#125]).
+  Previously, breakwater retried in a busy loop, which used a whole CPU core and flooded the logs.
 - Keep updating the Prometheus metrics after the exporter fell behind, e.g. because the system was overloaded ([#127]).
   Previously, they kept their last values until breakwater was restarted.
 - Keep running if the VNC sink fell behind on the statistics, e.g. because the system was overloaded ([#128]).
   Previously, the whole server stopped.
+- Record and stream videos at the right speed when using the ffmpeg sink, and respect `--fps` ([#129]).
+  Previously, they were about 17% too slow, and ffmpeg always got 30 frames per second.
+- Stop the server if a sink panics, as we already do if it fails ([#130]).
+  Previously, breakwater kept running without that sink.
+- Reject `--ffmpeg-rtmp-address` in combination with `--ffmpeg-video-save-folder`, as we don't support both at once ([#130]).
+  Previously, the ffmpeg sink panicked.
+- Refuse to start the VNC sink if the canvas is lower than 36 pixels ([#130]).
+  Previously, the sink panicked.
+- Reject invalid values for `--fps`, such as `0` ([#131]).
+  Previously, e.g. the web sink panicked.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
-[#131]: https://github.com/sbernauer/breakwater/pull/131
 [#124]: https://github.com/sbernauer/breakwater/pull/124
 [#125]: https://github.com/sbernauer/breakwater/pull/125
-[#129]: https://github.com/sbernauer/breakwater/pull/129
 [#127]: https://github.com/sbernauer/breakwater/pull/127
 [#128]: https://github.com/sbernauer/breakwater/pull/128
+[#129]: https://github.com/sbernauer/breakwater/pull/129
+[#130]: https://github.com/sbernauer/breakwater/pull/130
+[#131]: https://github.com/sbernauer/breakwater/pull/131
 
 ## [0.24.0] - 2026-12-29
 

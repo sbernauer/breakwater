@@ -85,6 +85,13 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> VncSink<'_, FB> {
         statistics_information_rx: broadcast::Receiver<StatisticsInformationEvent>,
         terminate_signal_rx: broadcast::Receiver<()>,
     ) -> eyre::Result<Self> {
+        ensure!(
+            fb.get_height() > STATS_HEIGHT,
+            "the VNC sink needs a canvas height of at least {} pixels, \
+            as the statistics cover the lowest {STATS_HEIGHT}",
+            STATS_HEIGHT + 1
+        );
+
         // We ship our own copy of Arial.ttf, so that users don't need to download and provide it
         let font = if font.as_str() == "Arial.ttf" {
             let font_bytes = include_bytes!("../../../Arial.ttf");
@@ -328,8 +335,38 @@ pub fn vnc_listen_addresses_v4_v6(
 #[cfg(test)]
 mod tests {
     use breakwater_parser::SimpleFrameBuffer;
+    use rstest::rstest;
 
     use super::*;
+
+    fn cli_args() -> VncSinkCliArgs {
+        VncSinkCliArgs {
+            // The tests don't need a client, so don't listen on any port
+            vnc_listen_addresses: vec![],
+            text: String::new(),
+            font: "Arial.ttf".to_owned(),
+        }
+    }
+
+    #[rstest]
+    #[case(STATS_HEIGHT, false)]
+    #[case(STATS_HEIGHT + 1, true)]
+    fn needs_space_for_the_canvas(#[case] height: usize, #[case] valid: bool) {
+        let (statistics_tx, _statistics_rx) = mpsc::channel(1);
+        let (_statistics_information_tx, statistics_information_rx) = broadcast::channel(1);
+        let (_terminate_signal_tx, terminate_signal_rx) = broadcast::channel(1);
+
+        let result = VncSink::new(
+            Arc::new(SimpleFrameBuffer::new(64, height)),
+            &cli_args(),
+            30,
+            statistics_tx,
+            statistics_information_rx,
+            terminate_signal_rx,
+        );
+
+        assert_eq!(result.is_ok(), valid);
+    }
 
     #[tokio::test]
     async fn keeps_running_if_lagged() {
@@ -338,12 +375,7 @@ mod tests {
         let (terminate_signal_tx, terminate_signal_rx) = broadcast::channel(1);
         let mut sink = VncSink::new(
             Arc::new(SimpleFrameBuffer::new(64, 64)),
-            &VncSinkCliArgs {
-                // The test doesn't need a client, so don't listen on any port
-                vnc_listen_addresses: vec![],
-                text: String::new(),
-                font: "Arial.ttf".to_owned(),
-            },
+            &cli_args(),
             30,
             statistics_tx,
             statistics_information_rx,

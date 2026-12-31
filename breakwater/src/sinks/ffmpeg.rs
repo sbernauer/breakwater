@@ -17,7 +17,8 @@ pub struct FfmpegSinkCliArgs {
     pub rtmp_address: Option<String>,
 
     /// Enable dump of video stream into file. File location will be `<VIDEO_SAVE_FOLDER>/pixelflut_dump_{timestamp}.mp4`
-    #[clap(long = "ffmpeg-video-save-folder")]
+    // Writing to both at once isn't implemented yet
+    #[clap(long = "ffmpeg-video-save-folder", conflicts_with = "rtmp_address")]
     pub video_save_folder: Option<String>,
 }
 
