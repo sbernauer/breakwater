@@ -141,7 +141,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for Ffmpeg
             .take()
             .expect("child did not have a handle to stdin");
 
-        let mut interval = time::interval(Duration::from_micros(1_000_000 / 30));
+        let mut interval = time::interval(Duration::from_micros(1_000_000 / u64::from(self.fps)));
         loop {
             if self.terminate_signal_rx.try_recv().is_ok() {
                 // Normally we would send SIGINT to ffmpeg and let the process shutdown gracefully and afterwards call
@@ -194,6 +194,8 @@ impl<FB: FrameBuffer + PixelColorBytes> FfmpegSink<FB> {
             ("f", "rawvideo"),
             ("pixel_format", "rgb0"),
             ("video_size", video_size.as_str()),
+            // Without this ffmpeg assumes 25 fps
+            ("framerate", self.fps.to_string().as_str()),
             ("i", "-"),
             ("f", "lavfi"),
             ("i", "anullsrc=channel_layout=stereo:sample_rate=44100"),
