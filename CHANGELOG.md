@@ -26,6 +26,7 @@ All notable changes to this project will be documented in this file.
   Previously, the sink panicked.
 - Reject invalid values for `--fps`, such as `0` ([#131]).
   Previously, e.g. the web sink panicked.
+- Don't show leftover memory contents to VNC viewers, e.g. before the first frame is drawn ([#133]).
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -35,6 +36,7 @@ All notable changes to this project will be documented in this file.
 [#129]: https://github.com/sbernauer/breakwater/pull/129
 [#130]: https://github.com/sbernauer/breakwater/pull/130
 [#131]: https://github.com/sbernauer/breakwater/pull/131
+[#133]: https://github.com/sbernauer/breakwater/pull/133
 
 ## [0.24.0] - 2026-12-29
 

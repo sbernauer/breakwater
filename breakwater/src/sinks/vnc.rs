@@ -132,7 +132,10 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> VncSink<'_, FB> {
             }
         }
 
-        rfb_framebuffer_malloc(screen, (fb.get_size() * 4/* bytes per pixel */) as u64);
+        let fb_bytes = fb.get_size() * FB_BYTES_PER_PIXEL;
+        rfb_framebuffer_malloc(screen, fb_bytes as u64);
+        // The memory is uninitialized, and clients can connect before we draw the first frame
+        unsafe { (*screen).frameBuffer.write_bytes(0, fb_bytes) };
         rfb_init_server(screen);
         rfb_run_event_loop(screen, 1, 1);
 
@@ -366,6 +369,32 @@ mod tests {
         );
 
         assert_eq!(result.is_ok(), valid);
+    }
+
+    #[test]
+    fn framebuffer_starts_black() {
+        let (statistics_tx, _statistics_rx) = mpsc::channel(1);
+        let (_statistics_information_tx, statistics_information_rx) = broadcast::channel(1);
+        let (_terminate_signal_tx, terminate_signal_rx) = broadcast::channel(1);
+        let fb = Arc::new(SimpleFrameBuffer::new(64, 64));
+
+        let sink = VncSink::new(
+            fb.clone(),
+            &cli_args(),
+            30,
+            statistics_tx,
+            statistics_information_rx,
+            terminate_signal_rx,
+        )
+        .expect("the VNC sink should start");
+
+        let vnc_fb = unsafe {
+            slice::from_raw_parts(
+                (*sink.screen).frameBuffer as *const u8,
+                fb.get_size() * FB_BYTES_PER_PIXEL,
+            )
+        };
+        assert!(vnc_fb.iter().all(|byte| *byte == 0));
     }
 
     #[tokio::test]
