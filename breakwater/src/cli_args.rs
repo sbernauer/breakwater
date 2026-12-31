@@ -160,7 +160,7 @@ pub struct StatisticsSaveFileCliArgs {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{Parser, error::ErrorKind};
     use rstest::rstest;
 
     use super::*;
@@ -224,5 +224,21 @@ mod tests {
         let result = CliArgs::try_parse_from(["breakwater", "--fps", fps]);
 
         assert_eq!(result.is_ok(), valid);
+    }
+
+    #[test]
+    fn test_ffmpeg_rtmp_and_file_conflict() {
+        let error = CliArgs::try_parse_from([
+            "breakwater",
+            "--enable-sink",
+            "ffmpeg",
+            "--ffmpeg-rtmp-address",
+            "rtmp://127.0.0.1:1935/live/test",
+            "--ffmpeg-video-save-folder",
+            "/tmp",
+        ])
+        .expect_err("the ffmpeg sink only supports one output");
+
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
 }
