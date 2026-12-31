@@ -23,9 +23,7 @@ use vncserver::{
 
 use crate::{
     sinks::{DisplaySink, DisplaySinkType, Sink},
-    statistics::{
-        STATISTICS_INFO_RECV_ERR, STATISTICS_SEND_ERR, StatisticsEvent, StatisticsInformationEvent,
-    },
+    statistics::{STATISTICS_SEND_ERR, StatisticsEvent, StatisticsInformationEvent},
 };
 
 const STATS_HEIGHT: usize = 35;
@@ -196,11 +194,9 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for VncSin
                 .await
                 .context(STATISTICS_SEND_ERR)?;
 
-            if !self.statistics_information_rx.is_empty() {
-                let statistics_information_event = self
-                    .statistics_information_rx
-                    .try_recv()
-                    .context(STATISTICS_INFO_RECV_ERR)?;
+            // This also ignores the error if we fell behind on statistics events, as we continue with the
+            // next one in the next frame.
+            if let Ok(statistics_information_event) = self.statistics_information_rx.try_recv() {
                 self.display_stats(&statistics_information_event);
             }
 
@@ -327,4 +323,51 @@ pub fn vnc_listen_addresses_v4_v6(
                 Ok((v4, Some(addr)))
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use breakwater_parser::SimpleFrameBuffer;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn keeps_running_if_lagged() {
+        let (statistics_tx, mut statistics_rx) = mpsc::channel(1);
+        let (statistics_information_tx, statistics_information_rx) = broadcast::channel(1);
+        let (terminate_signal_tx, terminate_signal_rx) = broadcast::channel(1);
+        let mut sink = VncSink::new(
+            Arc::new(SimpleFrameBuffer::new(64, 64)),
+            &VncSinkCliArgs {
+                // The test doesn't need a client, so don't listen on any port
+                vnc_listen_addresses: vec![],
+                text: String::new(),
+                font: "Arial.ttf".to_owned(),
+            },
+            30,
+            statistics_tx,
+            statistics_information_rx,
+            terminate_signal_rx,
+        )
+        .expect("the VNC sink should start");
+
+        // The channel only has space for a single event, so the sink misses the first one
+        for _ in 0..2 {
+            statistics_information_tx
+                .send(StatisticsInformationEvent::default())
+                .expect("the sink still has the receiver");
+        }
+
+        // The sink reports every rendered frame. Stop it after the second one, so that it had the
+        // chance to read the statistics twice.
+        let (result, ()) = tokio::join!(async move { sink.run().await }, async {
+            for _ in 0..2 {
+                statistics_rx.recv().await;
+            }
+            // Fails if the sink already stopped, `result` contains the reason
+            let _ = terminate_signal_tx.send(());
+        });
+
+        result.expect("the sink should run until it is terminated");
+    }
 }
