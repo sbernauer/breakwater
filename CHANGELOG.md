@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
 
 - Keep running when the statistics can't be saved, e.g. because the disk is full ([#123]).
   Previously, a single failed save made breakwater drop all connections until it was restarted.
+- Reject invalid values for `--fps`, such as `0` ([#131]).
+  Previously, e.g. the web sink panicked.
 - Wait 100 ms after failing to accept a connection, e.g. because all file descriptors are in use ([#125]).
   Previously, breakwater retried in a busy loop, which used a whole CPU core and flooded the logs.
 - Release the connection when a client disconnects without reading our response ([#124]).
@@ -20,6 +22,7 @@ All notable changes to this project will be documented in this file.
   Previously, the whole server stopped.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
+[#131]: https://github.com/sbernauer/breakwater/pull/131
 [#124]: https://github.com/sbernauer/breakwater/pull/124
 [#125]: https://github.com/sbernauer/breakwater/pull/125
 [#129]: https://github.com/sbernauer/breakwater/pull/129
