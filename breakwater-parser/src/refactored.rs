@@ -108,7 +108,6 @@ impl<FB: FrameBuffer> RefactoredParser<FB> {
         current_ts: FB::Timestamp,
         mut idx: usize,
     ) -> (usize, usize) {
-        let previous = idx;
         idx += 2;
 
         let command_bytes = unsafe { (buffer.as_ptr().add(idx) as *const u64).read_unaligned() };
@@ -122,7 +121,7 @@ impl<FB: FrameBuffer> RefactoredParser<FB> {
             .set(x as usize, y as usize, rgba | 0xff00_0000, current_ts);
 
         idx += 8;
-        (idx, previous)
+        (idx, idx)
     }
 
     #[inline(always)]
@@ -282,7 +281,7 @@ impl<FB: FrameBuffer> RefactoredParser<FB> {
         // call, so computing it per write would just waste throughput on the hot path.
         let current_ts = self.fb.current_ts();
 
-        let mut last_byte_parsed = 0;
+        let mut bytes_parsed = 0;
 
         let mut i = 0; // We can't use a for loop here because Rust don't lets use skip characters by incrementing i
         let loop_end = buffer.len().saturating_sub(PARSER_LOOKAHEAD); // Let's extract the .len() call and the subtraction into it's own variable so we only compute it once
@@ -291,28 +290,28 @@ impl<FB: FrameBuffer> RefactoredParser<FB> {
             let current_command =
                 unsafe { (buffer.as_ptr().add(i) as *const u64).read_unaligned() };
             if current_command & 0x00ff_ffff == PX_PATTERN {
-                (i, last_byte_parsed) = self.handle_pixel(simd, buffer, current_ts, i, response);
+                (i, bytes_parsed) = self.handle_pixel(simd, buffer, current_ts, i, response);
             } else if cfg!(feature = "binary-set-pixel")
                 && current_command & 0x0000_ffff == PB_PATTERN
             {
-                (i, last_byte_parsed) = self.handle_binary_pixel(buffer, current_ts, i);
+                (i, bytes_parsed) = self.handle_binary_pixel(buffer, current_ts, i);
             } else if current_command & 0x00ff_ffff_ffff_ffff == OFFSET_PATTERN {
                 i += 7;
                 self.handle_offset(&mut i, buffer);
-                last_byte_parsed = i;
+                bytes_parsed = i;
             } else if current_command & 0xffff_ffff == SIZE_PATTERN {
                 i += 4;
-                last_byte_parsed = i;
+                bytes_parsed = i;
                 self.handle_size(response);
             } else if current_command & 0xffff_ffff == HELP_PATTERN {
                 i += 4;
-                last_byte_parsed = i;
+                bytes_parsed = i;
                 Self::handle_help(response);
             } else {
                 i += 1;
             }
         }
 
-        last_byte_parsed.wrapping_sub(1)
+        bytes_parsed
     }
 }

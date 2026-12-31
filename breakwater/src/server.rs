@@ -281,7 +281,7 @@ pub async fn handle_connection(
                 *i = 0;
             }
 
-            let last_byte_parsed =
+            let bytes_parsed =
                 parser.parse(&buffer[..data_end + parser_lookahead], &mut response_buf);
 
             if !response_buf.is_empty() {
@@ -292,16 +292,14 @@ pub async fn handle_connection(
                 response_buf.clear();
             }
 
-            // IMPORTANT: We have to subtract 1 here, as e.g. we have "PX 0 0\n" data_end is 7 and parser_state.last_byte_parsed is 6.
-            // This happens, because last_byte_parsed is an index starting at 0, so index 6 is from an array of length 7
-            leftover_bytes_in_buffer = data_end.saturating_sub(last_byte_parsed).saturating_sub(1);
+            leftover_bytes_in_buffer = data_end.saturating_sub(bytes_parsed);
 
             // dbg!(
             //     buffer.len(),
-            //     last_byte_parsed,
+            //     bytes_parsed,
             //     leftover_bytes_in_buffer,
             //     &buffer[..25],
-            //     &buffer[last_byte_parsed.saturating_sub(5)..last_byte_parsed],
+            //     &buffer[bytes_parsed.saturating_sub(5)..bytes_parsed],
             //     &buffer[buffer.len().saturating_sub(5)..]
             // );
 
@@ -311,10 +309,7 @@ pub async fn handle_connection(
 
             if leftover_bytes_in_buffer > 0 {
                 // We need to move the leftover bytes to the beginning of the buffer so that the next loop iteration con work on them
-                buffer.copy_within(
-                    last_byte_parsed + 1..last_byte_parsed + 1 + leftover_bytes_in_buffer,
-                    0,
-                );
+                buffer.copy_within(bytes_parsed..bytes_parsed + leftover_bytes_in_buffer, 0);
             }
         }
     }

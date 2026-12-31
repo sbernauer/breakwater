@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- BREAKING: `Parser::parse` (and the C bindings) return the number of parsed bytes instead of the last parsed byte ([#134]).
+
 ### Fixed
 
 - Keep running when the statistics can't be saved, e.g. because the disk is full ([#123]).
@@ -26,9 +30,11 @@ All notable changes to this project will be documented in this file.
   Previously, the sink panicked.
 - Reject invalid values for `--fps`, such as `0` ([#131]).
   Previously, e.g. the web sink panicked.
-- Don't show leftover memory contents to VNC viewers, e.g. before the first frame is drawn ([#133]).
 - Restore the denied connections from the statistics save file ([#132]).
   Previously, they started at zero again after every restart.
+- Don't show leftover memory contents to VNC viewers, e.g. before the first frame is drawn ([#133]).
+- Don't lose commands that are split across two reads from the network ([#134]).
+  Previously, this happened if a read didn't contain any complete command, and right after `SIZE`, `HELP` and `PXMULTI`.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -40,6 +46,7 @@ All notable changes to this project will be documented in this file.
 [#131]: https://github.com/sbernauer/breakwater/pull/131
 [#132]: https://github.com/sbernauer/breakwater/pull/132
 [#133]: https://github.com/sbernauer/breakwater/pull/133
+[#134]: https://github.com/sbernauer/breakwater/pull/134
 
 ## [0.24.0] - 2026-12-29
 
