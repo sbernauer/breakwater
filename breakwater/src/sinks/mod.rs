@@ -83,16 +83,8 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
     )?;
 
     let mut sink_tasks = Vec::new();
-    for mut sink in sinks {
-        let terminate_signal_tx = terminate_signal_tx.clone();
-        sink_tasks.push(tokio::spawn(async move {
-            let result = sink.run().await;
-            // A sink exiting - whether because it crashed or stopped normally - should bring the
-            // whole server down, so signal termination to all other tasks (and the shutdown
-            // handler). Best-effort: ignore the error if there are no receivers left.
-            let _ = terminate_signal_tx.send(());
-            result
-        }));
+    for sink in sinks {
+        sink_tasks.push(spawn_sink(sink, terminate_signal_tx.clone()));
     }
 
     // Egui needs some special handling around threads, so it differs a bit
@@ -130,6 +122,22 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
     wait_for_shutdown(terminate_signal_tx, terminate_signal_rx).await?;
 
     Ok((sink_tasks, ffmpeg_thread_present))
+}
+
+/// Runs the sink in the background and signals termination once it exits.
+fn spawn_sink<FB: 'static>(
+    mut sink: Box<dyn DisplaySink<FB> + Send>,
+    terminate_signal_tx: broadcast::Sender<()>,
+) -> JoinHandle<eyre::Result<()>> {
+    tokio::spawn(async move {
+        // The sink gets its own task, so that we also continue here if it panics
+        let result = tokio::spawn(async move { sink.run().await }).await;
+        // A sink exiting - whether because it crashed or stopped normally - should bring the
+        // whole server down, so signal termination to all other tasks (and the shutdown
+        // handler). Best-effort: ignore the error if there are no receivers left.
+        let _ = terminate_signal_tx.send(());
+        result.context("sink panicked")?
+    })
 }
 
 /// Creates all the sinks the user enabled via `--enable-sink`.
@@ -273,4 +281,32 @@ async fn wait_for_sigterm() -> eyre::Result<()> {
     std::future::pending::<()>().await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PanickingSink;
+
+    #[async_trait]
+    impl DisplaySink<()> for PanickingSink {
+        async fn run(&mut self) -> eyre::Result<()> {
+            panic!("this sink always panics");
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_sink_signals_termination() {
+        let (terminate_signal_tx, mut terminate_signal_rx) = broadcast::channel(1);
+
+        let sink_task = spawn_sink(Box::new(PanickingSink), terminate_signal_tx);
+
+        terminate_signal_rx
+            .recv()
+            .await
+            .expect("the sink should signal termination");
+        let result = sink_task.await.expect("only the sink itself should panic");
+        assert!(result.is_err(), "the panic should be reported as error");
+    }
 }
