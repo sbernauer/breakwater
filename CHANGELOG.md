@@ -12,11 +12,13 @@ All notable changes to this project will be documented in this file.
   Previously, breakwater retried in a busy loop, which used a whole CPU core and flooded the logs.
 - Release the connection when a client disconnects without reading our response ([#124]).
   Previously, it counted towards `--connections-per-ip` and the connections in the statistics until breakwater was restarted.
+- Keep updating the Prometheus metrics after the exporter fell behind, e.g. because the system was overloaded ([#127]).
+  Previously, they kept their last values until breakwater was restarted.
 
-[#123]: https://github.com/sbernauer/breakwater/pull/123
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
 [#125]: https://github.com/sbernauer/breakwater/pull/125
+[#127]: https://github.com/sbernauer/breakwater/pull/127
 
 ## [0.24.0] - 2026-12-29
 
