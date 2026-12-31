@@ -21,7 +21,13 @@ pub struct CliArgs {
     pub height: usize,
 
     /// Frames per second the server should aim for.
-    #[clap(short, long, default_value_t = 30)]
+    // The sinks wait `1_000_000 / fps` microseconds between two frames, which must not be zero
+    #[clap(
+        short,
+        long,
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u32).range(1..=1_000_000),
+    )]
     pub fps: u32,
 
     /// Listen address the Prometheus exporter should listen on.
@@ -154,6 +160,7 @@ pub struct StatisticsSaveFileCliArgs {
 
 #[cfg(test)]
 mod tests {
+    use clap::{Parser, error::ErrorKind};
     use rstest::rstest;
 
     use super::*;
@@ -206,5 +213,32 @@ mod tests {
     #[case("2001:db8::1")]
     fn test_specified_ips_are_kept_as_is(#[case] ip: IpAddr) {
         assert_eq!(NetworkListenerCliArgs::resolve_ips(ip), vec![ip]);
+    }
+
+    #[rstest]
+    #[case("0", false)]
+    #[case("1", true)]
+    #[case("1000000", true)]
+    #[case("1000001", false)]
+    fn test_fps_range(#[case] fps: &str, #[case] valid: bool) {
+        let result = CliArgs::try_parse_from(["breakwater", "--fps", fps]);
+
+        assert_eq!(result.is_ok(), valid);
+    }
+
+    #[test]
+    fn test_ffmpeg_rtmp_and_file_conflict() {
+        let error = CliArgs::try_parse_from([
+            "breakwater",
+            "--enable-sink",
+            "ffmpeg",
+            "--ffmpeg-rtmp-address",
+            "rtmp://127.0.0.1:1935/live/test",
+            "--ffmpeg-video-save-folder",
+            "/tmp",
+        ])
+        .expect_err("the ffmpeg sink only supports one output");
+
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
 }

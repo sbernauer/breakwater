@@ -22,8 +22,6 @@ pub const STATS_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 pub const STATS_SLIDING_WINDOW_SIZE: usize = 5;
 pub const STATISTICS_SEND_ERR: &str = "failed to send on statistics channel";
 pub const STATISTICS_INFO_SEND_ERR: &str = "failed to send on statistics information channel";
-#[cfg(feature = "vnc")]
-pub const STATISTICS_INFO_RECV_ERR: &str = "failed to receive on statistics information channel";
 
 #[derive(Debug)]
 pub enum StatisticsEvent {
