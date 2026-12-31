@@ -10,8 +10,12 @@ All notable changes to this project will be documented in this file.
   Previously, a single failed save made breakwater drop all connections until it was restarted.
 - Wait 100 ms after failing to accept a connection, e.g. because all file descriptors are in use ([#125]).
   Previously, breakwater retried in a busy loop, which used a whole CPU core and flooded the logs.
+- Release the connection when a client disconnects without reading our response ([#124]).
+  Previously, it counted towards `--connections-per-ip` and the connections in the statistics until breakwater was restarted.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
+[#123]: https://github.com/sbernauer/breakwater/pull/123
+[#124]: https://github.com/sbernauer/breakwater/pull/124
 [#125]: https://github.com/sbernauer/breakwater/pull/125
 
 ## [0.24.0] - 2026-12-29
