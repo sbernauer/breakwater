@@ -34,6 +34,9 @@ pub(crate) const HELP_PATTERN: u64 = string_to_number(b"HELP\0\0\0\0");
 #[cfg(feature = "binary-sync-pixels")]
 pub(crate) const PXMULTI_PATTERN: u64 = string_to_number(b"PXMULTI\0");
 
+/// Length of the `PB` command, it has no newline at the end
+pub(crate) const PB_COMMAND_LEN: usize = "PBxxyyrgba".len();
+
 pub struct OriginalParser<FB: FrameBuffer> {
     connection_x_offset: usize,
     connection_y_offset: usize,
@@ -252,6 +255,11 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
             }
             #[cfg(feature = "binary-set-pixel")]
             if current_command & 0x0000_ffff == PB_PATTERN {
+                // The rest of the command is still missing, keep it for the next call
+                if loop_end - i < PB_COMMAND_LEN {
+                    return i;
+                }
+
                 let command_bytes =
                     unsafe { (buffer.as_ptr().add(i + 2) as *const u64).read_unaligned() };
 
@@ -262,7 +270,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                 // TODO: Support alpha channel (behind alpha feature flag)
                 self.fb
                     .set(x as usize, y as usize, rgba | 0xff00_0000, current_ts);
-                i += "PBxxyyrgba".len();
+                i += PB_COMMAND_LEN;
                 bytes_parsed = i;
                 continue;
             }

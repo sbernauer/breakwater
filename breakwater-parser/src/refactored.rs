@@ -7,7 +7,7 @@ use crate::{
     HELP_TEXT, Parser,
     framebuffer::FrameBuffer,
     original::{
-        HELP_PATTERN, OFFSET_PATTERN, PB_PATTERN, PX_PATTERN, SIZE_PATTERN,
+        HELP_PATTERN, OFFSET_PATTERN, PB_COMMAND_LEN, PB_PATTERN, PX_PATTERN, SIZE_PATTERN,
         parse_pixel_coordinates, simd_unhex,
     },
 };
@@ -294,6 +294,11 @@ impl<FB: FrameBuffer> RefactoredParser<FB> {
             } else if cfg!(feature = "binary-set-pixel")
                 && current_command & 0x0000_ffff == PB_PATTERN
             {
+                // The rest of the command is still missing, keep it for the next call
+                if loop_end - i < PB_COMMAND_LEN {
+                    return i;
+                }
+
                 (i, bytes_parsed) = self.handle_binary_pixel(buffer, current_ts, i);
             } else if current_command & 0x00ff_ffff_ffff_ffff == OFFSET_PATTERN {
                 i += 7;

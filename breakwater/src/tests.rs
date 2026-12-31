@@ -489,6 +489,31 @@ async fn test_split_commands(
     assert_returns_if_split(parser, input.as_bytes(), 0, expected).await;
 }
 
+#[cfg(feature = "binary-set-pixel")]
+#[rstest]
+#[tokio::test]
+async fn test_split_binary_set_pixel(
+    #[values(ParserImplementation::Original, ParserImplementation::Refactored)]
+    parser: ParserImplementation,
+) {
+    // 300 is 0x012c and 44 is 0x2c. If the parser took the missing bytes of the split `PB` command
+    // as zeros, it would draw to one of the white pixels.
+    let mut input = b"PX 0 0 ffffff\nPX 44 0 ffffff\nPX 300 0 ffffff\nPX 300 44 ffffff\n".to_vec();
+    input.extend(b"PB");
+    input.extend(300_u16.to_le_bytes()); // x
+    input.extend(300_u16.to_le_bytes()); // y
+    input.extend([0x11, 0x22, 0x33, 0xff]);
+    input.extend(b"PX 0 0\nPX 44 0\nPX 300 0\nPX 300 44\nPX 300 300\n");
+
+    assert_returns_if_split(
+        parser,
+        &input,
+        0,
+        "PX 0 0 ffffff\nPX 44 0 ffffff\nPX 300 0 ffffff\nPX 300 44 ffffff\nPX 300 300 112233\n",
+    )
+    .await;
+}
+
 #[cfg(feature = "binary-sync-pixels")]
 #[tokio::test]
 async fn test_split_after_binary_sync_pixels_header() {
