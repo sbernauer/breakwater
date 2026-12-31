@@ -114,7 +114,7 @@ jobs:
       - uses: actions-rs/cargo@v1
         with:
           command: doc
-          args: --document-private-items
+          args: --no-deps --document-private-items
 
   run_tests:
     name: Run Cargo Tests
@@ -153,8 +153,14 @@ jobs:
           command: test
           args: --features web-libdeflate --all-targets
 
-  run_tests_for_feature_combinations:
-    name: Run tests for all feature combinations
+  # Testing the powerset of all features takes hours, as every feature doubles the number of builds.
+  # The features of breakwater form two independent groups, so we only combine features within a
+  # group:
+  # 1. Sinks and metrics: They don't affect the test results, so we only check that they compile.
+  # 2. Protocol features (e.g. `alpha`): They only affect the parser and the tests, so we run the
+  #    tests.
+  check_feature_combinations:
+    name: Check all combinations of sink and metrics features
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v3
@@ -169,8 +175,28 @@ jobs:
         uses: ./.github/actions/install-ndi
       - name: Install cargo-hack
         run: cargo install cargo-hack --locked
-      - name: Run tests for all feature combinations
-        run: cargo hack test --workspace --feature-powerset --mutually-exclusive-features time-tracking,alpha --mutually-exclusive-features time-tracking,binary-sync-pixels
+      # We exclude the protocol features instead of listing the others, so that new features are
+      # checked by default. `default` only enables features that are part of the powerset anyway.
+      - name: Check all combinations of sink and metrics features
+        run: cargo hack check -p breakwater --all-targets --feature-powerset --exclude-features default,alpha,binary-set-pixel,binary-sync-pixels
+
+  run_tests_for_feature_combinations:
+    name: Run tests for all combinations of protocol features
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: 1.99.1
+          override: true
+      - name: Install cargo-hack
+        run: cargo install cargo-hack --locked
+      - name: Test all feature combinations of breakwater-parser
+        run: cargo hack test -p breakwater-parser --feature-powerset --exclude-features default --mutually-exclusive-features time-tracking,alpha --mutually-exclusive-features time-tracking,binary-sync-pixels
+      # `--include-features` skips the run without any features, `run_tests` covers it
+      - name: Test all combinations of protocol features in breakwater
+        run: cargo hack test -p breakwater --feature-powerset --include-features alpha,binary-set-pixel,binary-sync-pixels
 
   run_build:
     name: Build for ${{ matrix.target }}
