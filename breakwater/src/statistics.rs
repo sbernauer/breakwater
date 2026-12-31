@@ -161,7 +161,7 @@ impl Statistics {
             statistic_events: save_point.statistic_events,
             frame: save_point.frame,
             connections_for_ip: HashMap::new(),
-            denied_connections_for_ip: HashMap::new(),
+            denied_connections_for_ip: save_point.denied_connections_for_ip.clone(),
             bytes_for_ip: save_point.bytes_for_ip.clone(),
             bytes_per_s_window: SingleSumSMA::new(),
             bytes_per_s_for_ip_window: HashMap::new(),
@@ -329,5 +329,40 @@ mod tests {
         // `run` only returns if it stops, so hitting the timeout means that it's still running
         let result = tokio::time::timeout(Duration::from_millis(100), statistics.run()).await;
         assert!(result.is_err(), "statistics stopped: {result:?}");
+    }
+
+    #[test]
+    fn restores_statistics_from_save_file() {
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let save_point = StatisticsInformationEvent {
+            denied_connections_for_ip: HashMap::from([(ip, 3)]),
+            bytes_for_ip: HashMap::from([(ip, 42)]),
+            ..Default::default()
+        };
+        let save_file = std::env::temp_dir()
+            .join(format!("breakwater-test-{}.json", std::process::id()))
+            .display()
+            .to_string();
+        save_point
+            .save_to_file(&save_file)
+            .expect("the temporary directory should be writable");
+
+        let statistics = Statistics::new(
+            mpsc::channel(1).1,
+            broadcast::channel(1).0,
+            StatisticsSaveMode::Enabled {
+                save_file: save_file.clone(),
+                interval: Duration::from_secs(10),
+            },
+        );
+        // Clean up before checking anything
+        std::fs::remove_file(&save_file).expect("the save file should still exist");
+
+        let statistics = statistics.expect("the save file should be readable");
+        assert_eq!(statistics.bytes_for_ip, save_point.bytes_for_ip);
+        assert_eq!(
+            statistics.denied_connections_for_ip,
+            save_point.denied_connections_for_ip
+        );
     }
 }

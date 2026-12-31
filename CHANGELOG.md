@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Restore the denied connections from the statistics save file ([#132]).
+  Previously, they started at zero again after every restart.
 - Keep running when the statistics can't be saved, e.g. because the disk is full ([#123]).
   Previously, a single failed save made breakwater drop all connections until it was restarted.
 - Wait 100 ms after failing to accept a connection, e.g. because all file descriptors are in use ([#125]).
@@ -15,6 +17,7 @@ All notable changes to this project will be documented in this file.
 - Keep updating the Prometheus metrics after the exporter fell behind, e.g. because the system was overloaded ([#127]).
   Previously, they kept their last values until breakwater was restarted.
 
+[#132]: https://github.com/sbernauer/breakwater/pull/132
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
 [#125]: https://github.com/sbernauer/breakwater/pull/125
