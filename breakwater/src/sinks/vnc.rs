@@ -1,6 +1,7 @@
 use core::slice;
 use std::{
-    ffi::CString,
+    ffi::{CString, c_int},
+    fmt::Display,
     net::{SocketAddr, SocketAddrV4, SocketAddrV6},
     str::FromStr,
     sync::Arc,
@@ -28,6 +29,9 @@ use crate::{
 };
 
 const STATS_HEIGHT: usize = 35;
+
+/// What libvncserver uses for sockets that aren't open
+const INVALID_SOCKET: c_int = -1;
 
 #[derive(Clone, Debug, clap::Args)]
 #[command(next_help_heading = "VNC sink options")]
@@ -138,6 +142,14 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> VncSink<'_, FB> {
         // The memory is uninitialized, and clients can connect before we draw the first frame
         unsafe { (*screen).frameBuffer.write_bytes(0, fb_bytes) };
         rfb_init_server(screen);
+        // libvncserver only logs if it can't listen on an address. It tries IPv4 first and stops at the
+        // first error.
+        if let Some(v4) = v4 {
+            ensure_listening(unsafe { (*screen).listenSock }, v4)?;
+        }
+        if let Some(v6) = v6 {
+            ensure_listening(unsafe { (*screen).listen6Sock }, v6)?;
+        }
         rfb_run_event_loop(screen, 1, 1);
 
         unsafe {
@@ -298,6 +310,15 @@ impl<FB: FrameBuffer + PixelColorBytes> VncSink<'_, FB> {
     }
 }
 
+fn ensure_listening(socket: c_int, address: impl Display) -> eyre::Result<()> {
+    ensure!(
+        socket != INVALID_SOCKET,
+        "failed to listen on {address}, please see the logs of libvncserver for the reason. \
+        You can change the addresses using --vnc-listen-address, e.g. if you don't have IPv6"
+    );
+    Ok(())
+}
+
 fn format_per_s(value: f64) -> String {
     match NumberPrefix::decimal(value) {
         NumberPrefix::Prefixed(prefix, n) => format!("{n:.1}{prefix}"),
@@ -339,6 +360,8 @@ pub fn vnc_listen_addresses_v4_v6(
 
 #[cfg(test)]
 mod tests {
+    use std::net::TcpListener;
+
     use breakwater_parser::SimpleFrameBuffer;
     use rstest::rstest;
 
@@ -371,6 +394,32 @@ mod tests {
         );
 
         assert_eq!(result.is_ok(), valid);
+    }
+
+    #[rstest]
+    #[case::ipv4("127.0.0.1:0")]
+    #[case::ipv6("[::1]:0")]
+    fn fails_if_address_is_in_use(#[case] address: &str) {
+        let (statistics_tx, _statistics_rx) = mpsc::channel(1);
+        let (_statistics_information_tx, statistics_information_rx) = broadcast::channel(1);
+        let (_terminate_signal_tx, terminate_signal_rx) = broadcast::channel(1);
+        let listener = TcpListener::bind(address).expect("a free port should be available");
+        let address = listener.local_addr().expect("the listener is bound");
+
+        let result = VncSink::new(
+            Arc::new(SimpleFrameBuffer::new(64, 64)),
+            &VncSinkCliArgs {
+                vnc_listen_addresses: vec![address],
+                ..cli_args()
+            },
+            30,
+            statistics_tx,
+            statistics_information_rx,
+            terminate_signal_rx,
+        );
+
+        let err = result.err().expect("the address is already in use");
+        assert!(err.to_string().contains(&address.to_string()), "{err}");
     }
 
     #[test]
