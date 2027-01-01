@@ -41,6 +41,8 @@ All notable changes to this project will be documented in this file.
   Previously, recordings were unreadable if breakwater was stopped with `SIGTERM` (e.g. by `docker stop`), and outside of containers ffmpeg kept running forever.
   Breakwater also didn't stop if ffmpeg hung, e.g. because the RTMP server didn't answer.
   The ffmpeg sink now needs ffmpeg 6.0 or newer.
+- Keep the existing statistics save file intact if saving fails midway, e.g. because the disk is full, or if breakwater gets killed while saving ([#136]).
+  Previously, the file was cut off and breakwater refused to start with it.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -54,6 +56,7 @@ All notable changes to this project will be documented in this file.
 [#133]: https://github.com/sbernauer/breakwater/pull/133
 [#134]: https://github.com/sbernauer/breakwater/pull/134
 [#135]: https://github.com/sbernauer/breakwater/pull/135
+[#136]: https://github.com/sbernauer/breakwater/pull/136
 
 ## [0.24.0] - 2026-12-29
 
