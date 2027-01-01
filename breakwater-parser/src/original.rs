@@ -37,6 +37,10 @@ pub(crate) const PXMULTI_PATTERN: u64 = string_to_number(b"PXMULTI\0");
 /// Length of the `PB` command, it has no newline at the end
 pub(crate) const PB_COMMAND_LEN: usize = "PBxxyyrgba".len();
 
+/// Length of the `PXMULTI` command without the pixels
+#[cfg(feature = "binary-sync-pixels")]
+const PXMULTI_HEADER_LEN: usize = "PXMULTIxxyyllll".len();
+
 pub struct OriginalParser<FB: FrameBuffer> {
     connection_x_offset: usize,
     connection_y_offset: usize,
@@ -278,6 +282,11 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
             }
             #[cfg(feature = "binary-sync-pixels")]
             if current_command & 0x00ff_ffff_ffff_ffff == PXMULTI_PATTERN {
+                // The rest of the header is still missing, keep it for the next call
+                if loop_end - i < PXMULTI_HEADER_LEN {
+                    return i;
+                }
+
                 i += "PXMULTI".len();
                 let header = unsafe { (buffer.as_ptr().add(i) as *const u64).read_unaligned() };
                 i += 8;
@@ -286,7 +295,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                 let start_y = u16::from_le((header >> 16) as u16);
                 let len = u32::from_le((header >> 32) as u32);
                 let len_in_bytes = len as usize * 4;
-                let bytes_left_in_buffer = loop_end.saturating_sub(i);
+                let bytes_left_in_buffer = loop_end - i;
 
                 if len_in_bytes <= bytes_left_in_buffer {
                     // Easy going here

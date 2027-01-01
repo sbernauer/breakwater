@@ -568,22 +568,24 @@ async fn test_split_binary_set_pixel(
 
 #[cfg(feature = "binary-sync-pixels")]
 #[tokio::test]
-async fn test_split_after_binary_sync_pixels_header() {
-    let mut input = b"PXMULTI".to_vec();
-    input.extend(3_u16.to_le_bytes()); // x
-    input.extend(4_u16.to_le_bytes()); // y
+async fn test_split_binary_sync_pixels() {
+    // 300 is 0x012c and 44 is 0x2c. If the parser took the missing bytes of the split header as zeros,
+    // it would draw to one of the white pixels.
+    let mut input = b"PX 0 0 ffffff\nPX 44 0 ffffff\nPX 300 0 ffffff\nPX 300 44 ffffff\n".to_vec();
+    input.extend(b"PXMULTI");
+    input.extend(300_u16.to_le_bytes()); // x
+    input.extend(300_u16.to_le_bytes()); // y
     input.extend(2_u32.to_le_bytes()); // length
-    // Splitting the header itself isn't supported yet
-    let header_len = input.len();
     input.extend([0x11, 0x22, 0x33, 0]);
     input.extend([0x44, 0x55, 0x66, 0]);
-    input.extend(b"PX 0 0 ffffff\nPX 3 4\nPX 4 4\nPX 0 0\n");
+    input.extend(b"PX 0 0\nPX 44 0\nPX 300 0\nPX 300 44\nPX 300 300\nPX 301 300\n");
 
     assert_returns_if_split(
         ParserImplementation::Original,
         &input,
-        header_len,
-        "PX 3 4 112233\nPX 4 4 445566\nPX 0 0 ffffff\n",
+        0,
+        "PX 0 0 ffffff\nPX 44 0 ffffff\nPX 300 0 ffffff\nPX 300 44 ffffff\n\
+        PX 300 300 112233\nPX 301 300 445566\n",
     )
     .await;
 }
