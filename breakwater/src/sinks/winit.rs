@@ -127,6 +127,8 @@ impl<FB: FrameBuffer + PixelColorBytes> ApplicationHandler for WinitSink<FB> {
         };
 
         match event {
+            // This ends the sink, which stops the whole server
+            WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_size) => {
                 surface
                     .resize(
