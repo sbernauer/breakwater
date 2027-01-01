@@ -212,6 +212,10 @@ impl MultiPixelSet for SharedMemoryFrameBuffer {
             // We did not move
             return 0;
         }
+        // The starting index might be right behind the last pixel, where we must not access the buffer
+        if num_pixels == 0 {
+            return 0;
+        }
 
         let starting_ptr = unsafe {
             self.buffer
