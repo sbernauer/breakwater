@@ -202,11 +202,10 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                             let blue = rgba & 0xff;
 
                             let red: u32 =
-                                (((current >> 24) & 0xff) * alpha_comp + red * alpha) / 0xff;
+                                (((current >> 16) & 0xff) * alpha_comp + red * alpha) / 0xff;
                             let green: u32 =
-                                (((current >> 16) & 0xff) * alpha_comp + green * alpha) / 0xff;
-                            let blue: u32 =
-                                (((current >> 8) & 0xff) * alpha_comp + blue * alpha) / 0xff;
+                                (((current >> 8) & 0xff) * alpha_comp + green * alpha) / 0xff;
+                            let blue: u32 = ((current & 0xff) * alpha_comp + blue * alpha) / 0xff;
 
                             self.fb.set(
                                 x,

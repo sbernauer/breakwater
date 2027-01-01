@@ -471,6 +471,28 @@ async fn test_binary_sync_pixels_larger_than_buffer<FB: OriginalParserFrameBuffe
     assert_eq!(expected, stream.get_output());
 }
 
+#[cfg(feature = "alpha")]
+#[rstest]
+#[case::blue_over_red("PX 0 0 ff0000\nPX 0 0 0000ff80\n", "7f0080")]
+#[case::different_channels("PX 0 0 123456\nPX 0 0 abcdef80\n", "5e80a2")]
+#[case::twice("PX 0 0 ffffff\nPX 0 0 00000080\nPX 0 0 00000080\n", "3f3f3f")]
+#[case::transparent("PX 0 0 123456\nPX 0 0 abcdef00\n", "123456")]
+#[tokio::test]
+async fn test_alpha_blending(
+    #[case] input: &str,
+    #[case] expected_color: &str,
+    #[values(
+        ParserImplementation::Original,
+        ParserImplementation::Refactored,
+        ParserImplementation::Simd
+    )]
+    parser: ParserImplementation,
+) {
+    let input = format!("{input}PX 0 0\n");
+    let expected = format!("PX 0 0 {expected_color}\n");
+    assert_returns(parser, input.as_bytes(), &expected).await;
+}
+
 /// An invalid command must not prevent the command in the next line from being executed
 #[rstest]
 #[case::pixel_without_y("PX 12\n")]
