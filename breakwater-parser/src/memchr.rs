@@ -65,7 +65,7 @@ impl<FB: FrameBuffer> Parser for MemchrParser<FB> {
             }
         }
 
-        last_char_after_newline.saturating_sub(1)
+        last_char_after_newline
     }
 
     fn parser_lookahead(&self) -> usize {
