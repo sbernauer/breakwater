@@ -189,8 +189,8 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for VncSin
             )
         };
 
-        // A line less because the (height - STATS_SURFACE_HEIGHT) belongs to the stats and gets refreshed by them
-        let height_up_to_stats_text = self.fb.get_height() - STATS_HEIGHT - 1;
+        // The rows below belong to the stats and get refreshed by them
+        let height_up_to_stats_text = self.fb.get_height() - STATS_HEIGHT;
         let fb_size_up_to_stats_text = self.fb.get_width() * height_up_to_stats_text;
 
         let mut interval = time::interval(Duration::from_micros(1_000_000 / u64::from(self.fps)));
@@ -446,6 +446,46 @@ mod tests {
             )
         };
         assert!(vnc_fb.iter().all(|byte| *byte == 0));
+    }
+
+    #[tokio::test]
+    async fn draws_all_rows_above_stats() {
+        let (statistics_tx, mut statistics_rx) = mpsc::channel(1);
+        let (_statistics_information_tx, statistics_information_rx) = broadcast::channel(1);
+        let (terminate_signal_tx, terminate_signal_rx) = broadcast::channel(1);
+        let (width, height) = (64, 64);
+        let fb = Arc::new(SimpleFrameBuffer::new(width, height));
+        for y in 0..height {
+            for x in 0..width {
+                fb.set(x, y, 0xffff_ffff, ());
+            }
+        }
+        let mut sink = VncSink::new(
+            fb,
+            &cli_args(),
+            30,
+            statistics_tx,
+            statistics_information_rx,
+            terminate_signal_rx,
+        )
+        .expect("the VNC sink should start");
+
+        // The sink reports every rendered frame, stop it after the first one
+        let (result, ()) = tokio::join!(sink.run(), async {
+            statistics_rx.recv().await;
+            // Fails if the sink already stopped, `result` contains the reason
+            let _ = terminate_signal_tx.send(());
+        });
+        result.expect("the sink should run until it is terminated");
+
+        let vnc_fb = unsafe {
+            slice::from_raw_parts((*sink.screen).frameBuffer as *const u32, width * height)
+        };
+        let drawn_rows = vnc_fb
+            .chunks(width)
+            .take_while(|row| row.iter().all(|pixel| *pixel == 0xffff_ffff))
+            .count();
+        assert_eq!(drawn_rows, height - STATS_HEIGHT);
     }
 
     #[tokio::test]
