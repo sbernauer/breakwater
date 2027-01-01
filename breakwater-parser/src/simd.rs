@@ -505,8 +505,7 @@ fn parse_rgba(color: &[u8]) -> Option<u32> {
 }
 
 /// Blends `rgba` over the current pixel, with exactly the formula of `OriginalParser` so both stay
-/// comparable. That includes its bug of reading the channels of the current pixel one byte off
-/// (`>> 24/16/8` instead of `>> 16/8/0`).
+/// comparable
 #[cfg(feature = "alpha")]
 fn blend_pixel<FB: FrameBuffer>(fb: &FB, x: usize, y: usize, rgba: u32, ts: FB::Timestamp) {
     let alpha = (rgba >> 24) & 0xff;
@@ -519,7 +518,7 @@ fn blend_pixel<FB: FrameBuffer>(fb: &FB, x: usize, y: usize, rgba: u32, ts: FB::
 
     let alpha_comp = 0xff - alpha;
     let blend = |shift: u32| {
-        let current = (current >> (shift + 8)) & 0xff;
+        let current = (current >> shift) & 0xff;
         let new = (rgba >> shift) & 0xff;
         ((current * alpha_comp + new * alpha) / 0xff) << shift
     };
