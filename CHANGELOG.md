@@ -29,6 +29,10 @@ All notable changes to this project will be documented in this file.
 - Don't show leftover memory contents to VNC viewers, e.g. before the first frame is drawn ([#133]).
 - Restore the denied connections from the statistics save file ([#132]).
   Previously, they started at zero again after every restart.
+- Wait for ffmpeg to finish the video on shutdown ([#135]).
+  Previously, recordings were unreadable if breakwater was stopped with `SIGTERM` (e.g. by `docker stop`), and outside of containers ffmpeg kept running forever.
+  Breakwater also didn't stop if ffmpeg hung, e.g. because the RTMP server didn't answer.
+  The ffmpeg sink now needs ffmpeg 6.0 or newer.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -40,6 +44,7 @@ All notable changes to this project will be documented in this file.
 [#131]: https://github.com/sbernauer/breakwater/pull/131
 [#132]: https://github.com/sbernauer/breakwater/pull/132
 [#133]: https://github.com/sbernauer/breakwater/pull/133
+[#135]: https://github.com/sbernauer/breakwater/pull/135
 
 ## [0.24.0] - 2026-12-29
 
