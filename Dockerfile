@@ -18,9 +18,7 @@ COPY Arial.ttf .
 # * We can always build with vnc server support as the docker image contains all needed dependencies in any case
 # * While the "native-display" feature compiles successfully, we'd rather not offer the CLI option, as it might cause
 #   users to think it should work (which it doesn't). So let's not enable that feature
-# * We pick libdeflater over zlib-rs as it performs better in our default case, see breakwater/src/sinks/web/README.md for details.
-#   We only need to have a C compiler available.
-RUN cargo build --release --package breakwater --no-default-features --features prometheus,vnc,web,web-libdeflate,binary-set-pixel
+RUN cargo build --release --package breakwater --no-default-features --features prometheus,vnc,web,binary-set-pixel
 
 FROM debian:trixie-slim AS final
 RUN apt-get update && \

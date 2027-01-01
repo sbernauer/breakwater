@@ -15,7 +15,7 @@ use tokio::{
     sync::broadcast,
     time::{self, Instant},
 };
-use tracing::{info, trace, warn};
+use tracing::{info, instrument, trace, warn};
 
 use crate::{
     sinks::{
@@ -134,6 +134,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySinkType<FB> for We
 
 #[async_trait]
 impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for WebSink<FB> {
+    #[instrument(skip(self), err)]
     async fn run(&mut self) -> eyre::Result<()> {
         let state = self.state.clone();
 

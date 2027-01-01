@@ -67,7 +67,7 @@ async fn main() -> eyre::Result<()> {
     #[cfg(feature = "prometheus")]
     let prometheus_exporter_thread = tokio::spawn(async move { prometheus_exporter.run().await });
 
-    let (sink_tasks, ffmpeg_thread_present) = start_sinks(
+    let sink_tasks = start_sinks(
         &args.sinks,
         fb.clone(),
         &args.network_listener.resolve_advertised_endpoints(),
@@ -92,13 +92,7 @@ async fn main() -> eyre::Result<()> {
     // We need to stop this thread last, as others always try to send statistics to it
     statistics_thread.abort();
 
-    if ffmpeg_thread_present {
-        tracing::info!(
-            "successfully shut down (there might still be a ffmpeg process running - it's complicated)"
-        );
-    } else {
-        tracing::info!("successfully shut down");
-    }
+    tracing::info!("successfully shut down");
 
     Ok(())
 }

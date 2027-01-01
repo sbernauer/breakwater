@@ -474,6 +474,199 @@ async fn test_binary_sync_pixels_larger_than_buffer<FB: OriginalParserFrameBuffe
     assert_eq!(expected, stream.get_output());
 }
 
+#[cfg(feature = "alpha")]
+#[rstest]
+#[case::blue_over_red("PX 0 0 ff0000\nPX 0 0 0000ff80\n", "7f0080")]
+#[case::different_channels("PX 0 0 123456\nPX 0 0 abcdef80\n", "5e80a2")]
+#[case::twice("PX 0 0 ffffff\nPX 0 0 00000080\nPX 0 0 00000080\n", "3f3f3f")]
+#[case::transparent("PX 0 0 123456\nPX 0 0 abcdef00\n", "123456")]
+#[tokio::test]
+async fn test_alpha_blending(
+    #[case] input: &str,
+    #[case] expected_color: &str,
+    #[values(
+        ParserImplementation::Original,
+        ParserImplementation::Refactored,
+        ParserImplementation::Simd
+    )]
+    parser: ParserImplementation,
+) {
+    let input = format!("{input}PX 0 0\n");
+    let expected = format!("PX 0 0 {expected_color}\n");
+    assert_returns(parser, input.as_bytes(), &expected).await;
+}
+
+/// An invalid command must not prevent the command in the next line from being executed
+#[rstest]
+#[case::pixel_without_y("PX 12\n")]
+#[case::pixel_without_coordinates("PX \n")]
+#[case::offset_without_y("OFFSET 12\n")]
+#[case::offset_without_coordinates("OFFSET \n")]
+#[tokio::test]
+async fn test_command_after_invalid_command(
+    #[case] invalid: &str,
+    #[values(
+        ParserImplementation::Original,
+        ParserImplementation::Refactored,
+        ParserImplementation::Simd
+    )]
+    parser: ParserImplementation,
+) {
+    let input = format!("{invalid}PX 0 0 ffffff\nPX 0 0\n");
+    assert_returns(parser, input.as_bytes(), "PX 0 0 ffffff\n").await;
+}
+
+#[rstest]
+#[case("PX 0 0 ffffff\nPX 0 0\n", "PX 0 0 ffffff\n")]
+#[case("SIZE\nPX 0 0 ffffff\nPX 0 0\n", "SIZE 640 480\nPX 0 0 ffffff\n")]
+#[case("PX 0 0 ffffff\nSIZE\nPX 0 0\n", "SIZE 640 480\nPX 0 0 ffffff\n")]
+// Invalid commands before the split one, longer than what the server keeps for the next read
+#[case(
+    "PX -10 10 ffffff\nPX 10 -5 ffffff\nPX 7 7 ffffff\nPX 7 7\n",
+    "PX 7 7 ffffff\n"
+)]
+#[case("PX -1 0 abcdef\nPX 10 200 ffffff\nPX 10 200\n", "PX 10 200 ffffff\n")]
+#[case(
+    "this is not a pixelflut command\nPX 0 0 ffffff\nPX 0 0\n",
+    "PX 0 0 ffffff\n"
+)]
+#[tokio::test]
+async fn test_split_commands(
+    #[case] input: &str,
+    #[case] expected: &str,
+    #[values(
+        ParserImplementation::Original,
+        ParserImplementation::Refactored,
+        ParserImplementation::Simd
+    )]
+    parser: ParserImplementation,
+) {
+    assert_returns_if_split(parser, input.as_bytes(), 0, expected).await;
+}
+
+#[cfg(feature = "binary-set-pixel")]
+#[rstest]
+#[tokio::test]
+async fn test_split_binary_set_pixel(
+    #[values(ParserImplementation::Original, ParserImplementation::Refactored)]
+    parser: ParserImplementation,
+) {
+    // 300 is 0x012c and 44 is 0x2c. If the parser took the missing bytes of the split `PB` command
+    // as zeros, it would draw to one of the white pixels.
+    let mut input = b"PX 0 0 ffffff\nPX 44 0 ffffff\nPX 300 0 ffffff\nPX 300 44 ffffff\n".to_vec();
+    input.extend(b"PB");
+    input.extend(300_u16.to_le_bytes()); // x
+    input.extend(300_u16.to_le_bytes()); // y
+    input.extend([0x11, 0x22, 0x33, 0xff]);
+    input.extend(b"PX 0 0\nPX 44 0\nPX 300 0\nPX 300 44\nPX 300 300\n");
+
+    assert_returns_if_split(
+        parser,
+        &input,
+        0,
+        "PX 0 0 ffffff\nPX 44 0 ffffff\nPX 300 0 ffffff\nPX 300 44 ffffff\nPX 300 300 112233\n",
+    )
+    .await;
+}
+
+#[cfg(feature = "binary-sync-pixels")]
+#[tokio::test]
+async fn test_split_after_binary_sync_pixels_header() {
+    let mut input = b"PXMULTI".to_vec();
+    input.extend(3_u16.to_le_bytes()); // x
+    input.extend(4_u16.to_le_bytes()); // y
+    input.extend(2_u32.to_le_bytes()); // length
+    // Splitting the header itself isn't supported yet
+    let header_len = input.len();
+    input.extend([0x11, 0x22, 0x33, 0]);
+    input.extend([0x44, 0x55, 0x66, 0]);
+    input.extend(b"PX 0 0 ffffff\nPX 3 4\nPX 4 4\nPX 0 0\n");
+
+    assert_returns_if_split(
+        ParserImplementation::Original,
+        &input,
+        header_len,
+        "PX 3 4 112233\nPX 4 4 445566\nPX 0 0 ffffff\n",
+    )
+    .await;
+}
+
+/// A client that disconnects without reading our response must not occupy one of the
+/// `--connections-per-ip` forever, and also not be counted as connected in the statistics.
+#[rstest]
+#[tokio::test]
+async fn test_client_disconnects_before_response(
+    ip: IpAddr,
+    fb: Arc<SharedMemoryFrameBuffer>,
+    statistics_channel: (
+        mpsc::Sender<StatisticsEvent>,
+        mpsc::Receiver<StatisticsEvent>,
+    ),
+) {
+    let (statistics_tx, mut statistics_rx) = statistics_channel;
+    let (connection_dropped_tx, mut connection_dropped_rx) = mpsc::unbounded_channel();
+
+    // The server can still read the request, but writing the response fails
+    let (mut client, stream) = tokio::io::duplex(64);
+    client
+        .write_all(b"PX 0 0\n")
+        .await
+        .expect("the request fits into the buffer");
+    drop(client);
+
+    handle_connection(
+        stream,
+        ip,
+        OriginalParser::new(fb),
+        statistics_tx,
+        DEFAULT_NETWORK_BUFFER_SIZE,
+        Some(connection_dropped_tx),
+    )
+    .await
+    .expect("a disconnected client is not an error");
+
+    assert_eq!(connection_dropped_rx.recv().await, Some(ip));
+
+    let mut last_event = None;
+    while let Some(event) = statistics_rx.recv().await {
+        last_event = Some(event);
+    }
+    assert!(
+        matches!(last_event, Some(StatisticsEvent::ConnectionClosed { .. })),
+        "last event was {last_event:?}"
+    );
+}
+
+/// The bytes read since the last statistics event must not get lost when the connection closes
+#[rstest]
+#[tokio::test]
+async fn test_all_bytes_are_counted(
+    fb: Arc<SharedMemoryFrameBuffer>,
+    statistics_channel: (
+        mpsc::Sender<StatisticsEvent>,
+        mpsc::Receiver<StatisticsEvent>,
+    ),
+) {
+    let (statistics_tx, mut statistics_rx) = statistics_channel;
+    let input = "PX 0 0 ffffff\n".repeat(1000);
+
+    run_connection(
+        ParserImplementation::Original,
+        MockTcpStream::from_string(&input),
+        fb,
+        statistics_tx,
+    )
+    .await;
+
+    let mut counted = 0;
+    while let Some(event) = statistics_rx.recv().await {
+        if let StatisticsEvent::BytesRead { bytes, .. } = event {
+            counted += bytes;
+        }
+    }
+    assert_eq!(counted, input.len() as u64);
+}
+
 #[rstest]
 #[timeout(std::time::Duration::from_secs(5))]
 #[tokio::test]
@@ -521,10 +714,33 @@ async fn assert_returns(parser: ParserImplementation, input: &[u8], expected: &s
     assert_eq!(expected, stream.get_output());
 }
 
+/// Sends the `input` in two parts and checks that the response doesn't depend on where it was
+/// split. Tries all positions starting at `first_split`.
+async fn assert_returns_if_split(
+    parser: ParserImplementation,
+    input: &[u8],
+    first_split: usize,
+    expected: &str,
+) {
+    for split in first_split..input.len() {
+        let (first, second) = input.split_at(split);
+        let mut response = Vec::new();
+        // The server reads the two parts one after the other
+        let stream = tokio::io::join(first.chain(second), &mut response);
+        run_connection(parser, stream, fb(), statistics_channel().0).await;
+
+        assert_eq!(
+            expected,
+            String::from_utf8_lossy(&response),
+            "input was split after {split} bytes"
+        );
+    }
+}
+
 /// Handles a connection with the given parser, which the server picks per connection
 async fn run_connection<FB: OriginalParserFrameBuffer>(
     parser: ParserImplementation,
-    stream: &mut MockTcpStream,
+    stream: impl AsyncReadExt + AsyncWriteExt + Send + Unpin,
     fb: Arc<FB>,
     statistics_tx: mpsc::Sender<StatisticsEvent>,
 ) {

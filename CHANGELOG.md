@@ -4,6 +4,74 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- BREAKING: `Parser::parse` (and the C bindings) return the number of parsed bytes instead of the last parsed byte ([#134]).
+
+### Fixed
+
+- Keep running when the statistics can't be saved, e.g. because the disk is full ([#123]).
+  Previously, a single failed save made breakwater drop all connections until it was restarted.
+- Release the connection when a client disconnects without reading our response ([#124]).
+  Previously, it counted towards `--connections-per-ip` and the connections in the statistics until breakwater was restarted.
+- Wait 100 ms after failing to accept a connection, e.g. because all file descriptors are in use ([#125]).
+  Previously, breakwater retried in a busy loop, which used a whole CPU core and flooded the logs.
+- Keep updating the Prometheus metrics after the exporter fell behind, e.g. because the system was overloaded ([#127]).
+  Previously, they kept their last values until breakwater was restarted.
+- Keep running if the VNC sink fell behind on the statistics, e.g. because the system was overloaded ([#128]).
+  Previously, the whole server stopped.
+- Record and stream videos at the right speed when using the ffmpeg sink, and respect `--fps` ([#129]).
+  Previously, they were about 17% too slow, and ffmpeg always got 30 frames per second.
+- Stop the server if a sink panics, as we already do if it fails ([#130]).
+  Previously, breakwater kept running without that sink.
+- Reject `--ffmpeg-rtmp-address` in combination with `--ffmpeg-video-save-folder`, as we don't support both at once ([#130]).
+  Previously, the ffmpeg sink panicked.
+- Refuse to start the VNC sink if the canvas is lower than 36 pixels ([#130]).
+  Previously, the sink panicked.
+- Reject invalid values for `--fps`, such as `0` ([#131]).
+  Previously, e.g. the web sink panicked.
+- Restore the denied connections from the statistics save file ([#132]).
+  Previously, they started at zero again after every restart.
+- Don't show leftover memory contents to VNC viewers, e.g. before the first frame is drawn ([#133]).
+- Don't lose commands that are split across two reads from the network ([#134]).
+  Previously, this happened if a read didn't contain any complete command, and right after `SIZE`, `HELP` and `PXMULTI`.
+  It also happened after more than 22 bytes of invalid commands, which could draw a pixel at the wrong position as well.
+  A split `PB` command drew a pixel with the wrong color or at the wrong position.
+- Wait for ffmpeg to finish the video on shutdown ([#135]).
+  Previously, recordings were unreadable if breakwater was stopped with `SIGTERM` (e.g. by `docker stop`), and outside of containers ffmpeg kept running forever.
+  Breakwater also didn't stop if ffmpeg hung, e.g. because the RTMP server didn't answer.
+  The ffmpeg sink now needs ffmpeg 6.0 or newer.
+- Keep the existing statistics save file intact if saving fails midway, e.g. because the disk is full, or if breakwater gets killed while saving ([#136]).
+  Previously, the file was cut off and breakwater refused to start with it.
+- Count all bytes a client sent in the statistics ([#137]).
+  Previously, up to 250 ms of traffic could be missing per connection, and connections shorter than that weren't counted at all.
+- Execute the command after an invalid one when using the `original` parser, which is the default ([#138]).
+  Previously, it was ignored if the invalid command had no y coordinate, e.g. `PX 12` or `OFFSET 12`.
+- Blend with the correct color of the existing pixel when using the `alpha` feature ([#139]).
+  Previously, the color channels were mixed up, e.g. half transparent blue over red resulted in pure blue.
+- Limit the size of websocket messages from clients of the web sink to what a chat message needs ([#140]).
+  Previously, they could be up to 64 MiB large, and the server kept them in memory until they were complete.
+
+[#123]: https://github.com/sbernauer/breakwater/pull/123
+[#124]: https://github.com/sbernauer/breakwater/pull/124
+[#125]: https://github.com/sbernauer/breakwater/pull/125
+[#127]: https://github.com/sbernauer/breakwater/pull/127
+[#128]: https://github.com/sbernauer/breakwater/pull/128
+[#129]: https://github.com/sbernauer/breakwater/pull/129
+[#130]: https://github.com/sbernauer/breakwater/pull/130
+[#131]: https://github.com/sbernauer/breakwater/pull/131
+[#132]: https://github.com/sbernauer/breakwater/pull/132
+[#133]: https://github.com/sbernauer/breakwater/pull/133
+[#134]: https://github.com/sbernauer/breakwater/pull/134
+[#135]: https://github.com/sbernauer/breakwater/pull/135
+[#136]: https://github.com/sbernauer/breakwater/pull/136
+[#137]: https://github.com/sbernauer/breakwater/pull/137
+[#138]: https://github.com/sbernauer/breakwater/pull/138
+[#139]: https://github.com/sbernauer/breakwater/pull/139
+[#140]: https://github.com/sbernauer/breakwater/pull/140
+
+## [0.24.0] - 2026-12-29
+
 ### Added
 
 - Add the experimental `simd` parser, select it with `--parser simd` ([#108]).
@@ -14,12 +82,26 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Rewrite the canvas rendering of the `egui` sink: it now displays the canvas as an egui texture instead of using a custom renderer ([#106]).
+- The `web` sink compresses its frames with [sirocco](https://crates.io/crates/sirocco) instead of zlib-rs ([#120]).
+  At the default compression level it sends 16-18% less traffic per viewer and needs 16-50% less CPU, depending on the canvas.
+  Builds with the `web-libdeflate` feature still use libdeflate.
+- BREAKING: The Docker image compresses the frames of the `web` sink with sirocco instead of libdeflate ([#120]).
+  At the default compression level it needs 35-52% less CPU, but sends 5-6% more traffic per viewer.
+  `--web-frame-compression-level` only accepts levels up to 9 instead of 12, so breakwater refuses to start with a higher one.
+- BREAKING: Custom egui overlays need to export `versions_v2()` instead of `versions()`, see [the docs](https://github.com/sbernauer/breakwater/blob/0.24.0/docs/custom-overlay.md) ([#121]).
+  Breakwater now also checks the egui version of the overlay.
+  Previously, it could crash when loading an overlay built against a different egui version.
 
 ### Fixed
 
-- A client that resets its connection right after connecting no longer stops breakwater from accepting new connections ([#97]).
-- When accepting a connection fails, e.g. because breakwater ran out of file descriptors, it now pauses for 100 ms before trying again ([#97]).
-  Previously it retried at once, which kept a CPU core busy and flooded the log.
+- Keep accepting new connections when a client resets its connection right after connecting ([#119]).
+  Previously, a single such client stopped breakwater from accepting any new connections until it was restarted.
+
+[#106]: https://github.com/sbernauer/breakwater/pull/106
+[#108]: https://github.com/sbernauer/breakwater/pull/108
+[#119]: https://github.com/sbernauer/breakwater/pull/119
+[#120]: https://github.com/sbernauer/breakwater/pull/120
+[#121]: https://github.com/sbernauer/breakwater/pull/121
 
 ## [0.23.0] - 2026-11-02
 
@@ -62,7 +144,6 @@ All notable changes to this project will be documented in this file.
 [#84]: https://github.com/sbernauer/breakwater/pull/84
 [#95]: https://github.com/sbernauer/breakwater/pull/95
 [#96]: https://github.com/sbernauer/breakwater/pull/96
-[#97]: https://github.com/sbernauer/breakwater/pull/97
 [#99]: https://github.com/sbernauer/breakwater/pull/99
 [#100]: https://github.com/sbernauer/breakwater/pull/100
 [#101]: https://github.com/sbernauer/breakwater/pull/101
@@ -70,9 +151,7 @@ All notable changes to this project will be documented in this file.
 [#103]: https://github.com/sbernauer/breakwater/pull/103
 [#104]: https://github.com/sbernauer/breakwater/pull/104
 [#105]: https://github.com/sbernauer/breakwater/pull/105
-[#106]: https://github.com/sbernauer/breakwater/pull/106
 [#107]: https://github.com/sbernauer/breakwater/pull/107
-[#108]: https://github.com/sbernauer/breakwater/pull/108
 [#109]: https://github.com/sbernauer/breakwater/pull/109
 [#110]: https://github.com/sbernauer/breakwater/pull/110
 [#113]: https://github.com/sbernauer/breakwater/pull/113

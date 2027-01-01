@@ -26,7 +26,7 @@ crate-type = ["dylib"]
 
 ```rust
 #[unsafe(no_mangle)]
-pub extern "C" fn versions() -> breakwater_egui_overlay::Versions {
+pub extern "C" fn versions_v2() -> breakwater_egui_overlay::VersionsV2 {
     breakwater_egui_overlay::VERSIONS
 }
 ```

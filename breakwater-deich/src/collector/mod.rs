@@ -153,7 +153,7 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
     let metrics_task = tokio::spawn(log_metrics(metrics.clone(), workers.clone()));
     let statistics_metrics_task = tokio::spawn(async move { statistics_metrics.run().await });
 
-    let (sink_tasks, ffmpeg_thread_present) = start_sinks(
+    let sink_tasks = start_sinks(
         &args.sinks,
         render_fb.clone(),
         &args.advertised_endpoints,
@@ -181,13 +181,7 @@ pub async fn run(args: CollectorCliArgs) -> eyre::Result<()> {
 
     drain_task.abort();
 
-    if ffmpeg_thread_present {
-        info!(
-            "successfully shut down (there might still be a ffmpeg process running - it's complicated)"
-        );
-    } else {
-        info!("successfully shut down");
-    }
+    info!("successfully shut down");
 
     Ok(())
 }

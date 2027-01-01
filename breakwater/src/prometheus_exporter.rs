@@ -66,7 +66,15 @@ impl PrometheusExporter {
     }
 
     pub async fn run(&mut self) {
-        while let Ok(event) = self.statistics_information_rx.recv().await {
+        loop {
+            let event = match self.statistics_information_rx.recv().await {
+                Ok(event) => event,
+                // We fell behind on statistics events; just continue with the next one.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                // The statistics thread shut down, so will we.
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+
             self.metric_ips_v6.set(i64::from(event.ips_v6));
             self.metric_ips_v4.set(i64::from(event.ips_v4));
             self.metric_frame.set(event.frame as i64);
@@ -100,5 +108,32 @@ impl PrometheusExporter {
                     .set(*bytes as i64);
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn keeps_running_if_lagged() {
+        let (statistics_information_tx, statistics_information_rx) = broadcast::channel(1);
+        let mut exporter = PrometheusExporter::new("127.0.0.1:0", statistics_information_rx)
+            .expect("the exporter should start on a free port");
+
+        // The channel only has space for a single event, so the exporter misses the first one
+        for frame in [1, 2] {
+            statistics_information_tx
+                .send(StatisticsInformationEvent {
+                    frame,
+                    ..Default::default()
+                })
+                .expect("the exporter still has the receiver");
+        }
+        // `run` returns once the channel is closed and it processed all events
+        drop(statistics_information_tx);
+        exporter.run().await;
+
+        assert_eq!(exporter.metric_frame.get(), 2);
     }
 }

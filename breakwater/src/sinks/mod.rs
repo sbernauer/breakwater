@@ -64,7 +64,7 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
     fps: u32,
     statistics_tx: mpsc::Sender<StatisticsEvent>,
     statistics_information_rx: broadcast::Receiver<StatisticsInformationEvent>,
-) -> eyre::Result<(Vec<JoinHandle<eyre::Result<()>>>, bool)> {
+) -> eyre::Result<Vec<JoinHandle<eyre::Result<()>>>> {
     let enabled_sinks = &cli_args.enabled_sinks;
     if enabled_sinks.is_empty() {
         warn!("No sinks enabled, not displaying/serving anything");
@@ -72,7 +72,7 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
 
     let (terminate_signal_tx, terminate_signal_rx) = broadcast::channel::<()>(1);
 
-    let (sinks, ffmpeg_thread_present) = create_sinks(
+    let sinks = create_sinks(
         cli_args,
         &fb,
         advertised_endpoints,
@@ -83,16 +83,8 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
     )?;
 
     let mut sink_tasks = Vec::new();
-    for mut sink in sinks {
-        let terminate_signal_tx = terminate_signal_tx.clone();
-        sink_tasks.push(tokio::spawn(async move {
-            let result = sink.run().await;
-            // A sink exiting - whether because it crashed or stopped normally - should bring the
-            // whole server down, so signal termination to all other tasks (and the shutdown
-            // handler). Best-effort: ignore the error if there are no receivers left.
-            let _ = terminate_signal_tx.send(());
-            result
-        }));
+    for sink in sinks {
+        sink_tasks.push(spawn_sink(sink, terminate_signal_tx.clone()));
     }
 
     // Egui needs some special handling around threads, so it differs a bit
@@ -129,13 +121,26 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
     #[cfg(not(feature = "egui"))]
     wait_for_shutdown(terminate_signal_tx, terminate_signal_rx).await?;
 
-    Ok((sink_tasks, ffmpeg_thread_present))
+    Ok(sink_tasks)
+}
+
+/// Runs the sink in the background and signals termination once it exits.
+fn spawn_sink<FB: 'static>(
+    mut sink: Box<dyn DisplaySink<FB> + Send>,
+    terminate_signal_tx: broadcast::Sender<()>,
+) -> JoinHandle<eyre::Result<()>> {
+    tokio::spawn(async move {
+        // The sink gets its own task, so that we also continue here if it panics
+        let result = tokio::spawn(async move { sink.run().await }).await;
+        // A sink exiting - whether because it crashed or stopped normally - should bring the
+        // whole server down, so signal termination to all other tasks (and the shutdown
+        // handler). Best-effort: ignore the error if there are no receivers left.
+        let _ = terminate_signal_tx.send(());
+        result.context("sink panicked")?
+    })
 }
 
 /// Creates all the sinks the user enabled via `--enable-sink`.
-///
-/// Also returns whether the ffmpeg sink is among them, as it might leave a ffmpeg process behind
-/// during shutdown - which we want to tell the user about.
 // Several of these parameters are only consumed by feature-gated sinks, so they appear unused when those
 // features are disabled. We can't use `#[expect(...)]` here, as it would fail when all features are enabled.
 #[allow(unused_variables, clippy::unnecessary_wraps)]
@@ -147,12 +152,11 @@ fn create_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static>(
     statistics_tx: &mpsc::Sender<StatisticsEvent>,
     statistics_information_rx: &broadcast::Receiver<StatisticsInformationEvent>,
     terminate_signal_rx: &broadcast::Receiver<()>,
-) -> eyre::Result<(BoxedSinks<FB>, bool)> {
+) -> eyre::Result<BoxedSinks<FB>> {
     let enabled_sinks = &cli_args.enabled_sinks;
 
     let mut sinks = BoxedSinks::<FB>::new();
 
-    let mut ffmpeg_thread_present = false;
     if enabled_sinks.contains(&FfmpegSink::<FB>::sink_type()) {
         sinks.push(Box::new(FfmpegSink::new(
             fb.clone(),
@@ -160,7 +164,6 @@ fn create_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static>(
             fps,
             terminate_signal_rx.resubscribe(),
         )));
-        ffmpeg_thread_present = true;
     }
 
     #[cfg(feature = "winit")]
@@ -226,7 +229,7 @@ fn create_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static>(
         }
     }
 
-    Ok((sinks, ffmpeg_thread_present))
+    Ok(sinks)
 }
 
 /// Blocks until either the user requests a shutdown via Ctrl+C or `SIGTERM`, or one of the sinks
@@ -273,4 +276,32 @@ async fn wait_for_sigterm() -> eyre::Result<()> {
     std::future::pending::<()>().await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct PanickingSink;
+
+    #[async_trait]
+    impl DisplaySink<()> for PanickingSink {
+        async fn run(&mut self) -> eyre::Result<()> {
+            panic!("this sink always panics");
+        }
+    }
+
+    #[tokio::test]
+    async fn panicking_sink_signals_termination() {
+        let (terminate_signal_tx, mut terminate_signal_rx) = broadcast::channel(1);
+
+        let sink_task = spawn_sink(Box::new(PanickingSink), terminate_signal_tx);
+
+        terminate_signal_rx
+            .recv()
+            .await
+            .expect("the sink should signal termination");
+        let result = sink_task.await.expect("only the sink itself should panic");
+        assert!(result.is_err(), "the panic should be reported as error");
+    }
 }

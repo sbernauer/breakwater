@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use breakwater_egui_overlay::{DynamicOverlay, Versions};
+use breakwater_egui_overlay::{DynamicOverlay, VERSIONS, VersionsV2};
 use color_eyre::eyre::{self, Context};
 use tracing::instrument;
 
@@ -76,22 +76,21 @@ impl Drop for UiOverlay {
     }
 }
 
-/// loads a dynamic library for a custom overlay and checks its version
+/// loads a dynamic library for a custom overlay and checks its versions
 #[instrument(err)]
 pub fn load_and_check(dylib_path: impl AsRef<Path> + std::fmt::Debug) -> eyre::Result<UiOverlay> {
     unsafe {
         let dylib = libloading::Library::new(dylib_path.as_ref().as_os_str())
             .context("failed to load dynamic library")?;
-        let dylib_versions: libloading::Symbol<fn() -> Versions> = dylib
-            .get(b"versions")
-            .context("failed to locate 'versions()' function")?;
+        let dylib_versions: libloading::Symbol<extern "C" fn() -> VersionsV2> = dylib
+            .get(b"versions_v2")
+            .context("failed to locate 'versions_v2()' function")?;
 
         let dylib_versions = dylib_versions();
 
-        if dylib_versions != breakwater_egui_overlay::VERSIONS {
+        if dylib_versions != VERSIONS {
             tracing::error!(
-                "dylib versions ({dylib_versions:?}) do not match our versions ({:?})",
-                breakwater_egui_overlay::VERSIONS
+                "dylib versions ({dylib_versions:?}) do not match our versions ({VERSIONS:?})"
             );
             eyre::bail!("dynamic overlay version check failed");
         }

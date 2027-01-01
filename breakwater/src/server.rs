@@ -1,5 +1,5 @@
 use std::{
-    cmp::min,
+    cmp::max,
     collections::{HashMap, hash_map::Entry},
     fmt::{Debug, Display},
     io,
@@ -20,7 +20,7 @@ use tokio::{
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::mpsc,
     task::JoinSet,
-    time::{Instant, sleep},
+    time::Instant,
 };
 use tokio_stream::wrappers::TcpListenerStream;
 use tracing::instrument;
@@ -35,10 +35,11 @@ const CONNECTION_DENIED_TEXT: &[u8] = b"Connection denied as connection limit is
 // Every client connection spawns a new thread, so we need to limit the number of stat events we send
 const STATISTICS_REPORT_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Pause after a failed accept, e.g. when we are out of file descriptors. The pending connection
-/// stays in the backlog and `accept` fails again at once, so without a pause the loop would spin and
-/// flood the log. It's short, so file descriptors freed by leaving clients are used again quickly.
-const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+/// How long to wait after a new connection could not be accepted.
+///
+/// If e.g. all file descriptors are in use, the connection stays in the queue and accepting it fails
+/// again immediately. Without waiting this would use a whole CPU core and flood the logs.
+const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);
 
 pub struct Server<FB: FrameBuffer> {
     incoming_connections: SelectAll<TcpListenerStream>,
@@ -122,7 +123,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                 }
                 Err(err) => {
                     tracing::error!(?err, "failed to accept new client connection");
-                    sleep(ACCEPT_ERROR_BACKOFF).await;
+                    tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
                     continue;
                 }
             };
@@ -145,12 +146,13 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                 // If you connect via IPv4 you often show up as embedded inside an IPv6 address
                 // Extracting the embedded information here, so we get the real (TM) address
                 Ok(addr) => addr.ip().to_canonical(),
-                // E.g. the client already reset the connection, so there is nothing left to serve.
-                // Only log at debug level, as clients can trigger this at will.
+                // E.g. the client already reset the connection. There is nothing left to shut down, and
+                // dropping `stream` closes the socket. Only log at debug level, as clients can trigger
+                // this at will.
                 Err(err) => {
                     tracing::debug!(
                         ?err,
-                        "failed to get ip of new client connection, dropping it"
+                        "failed to get peer ip of new client connection, dropping it"
                     );
                     continue;
                 }
@@ -315,42 +317,48 @@ pub async fn handle_connection(
                 *i = 0;
             }
 
-            let last_byte_parsed =
+            let bytes_parsed =
                 parser.parse(&buffer[..data_end + parser_lookahead], &mut response_buf);
 
             if !response_buf.is_empty() {
-                stream
-                    .write_all(&response_buf)
-                    .await
-                    .context(STATISTICS_SEND_ERR)?;
+                // The client disconnected. Don't return here, as we still need to clean up the connection.
+                if stream.write_all(&response_buf).await.is_err() {
+                    break;
+                }
                 response_buf.clear();
             }
 
-            // IMPORTANT: We have to subtract 1 here, as e.g. we have "PX 0 0\n" data_end is 7 and parser_state.last_byte_parsed is 6.
-            // This happens, because last_byte_parsed is an index starting at 0, so index 6 is from an array of length 7
-            leftover_bytes_in_buffer = data_end.saturating_sub(last_byte_parsed).saturating_sub(1);
+            // There is no need to keep more than a command can take. This prevents malicious clients from
+            // sending gibberish and the buffer not getting drained. Keep the last bytes, as they can be the
+            // start of a command.
+            let leftover_start = max(bytes_parsed, data_end.saturating_sub(parser_lookahead));
+            leftover_bytes_in_buffer = data_end.saturating_sub(leftover_start);
 
             // dbg!(
             //     buffer.len(),
-            //     last_byte_parsed,
+            //     bytes_parsed,
             //     leftover_bytes_in_buffer,
             //     &buffer[..25],
-            //     &buffer[last_byte_parsed.saturating_sub(5)..last_byte_parsed],
+            //     &buffer[bytes_parsed.saturating_sub(5)..bytes_parsed],
             //     &buffer[buffer.len().saturating_sub(5)..]
             // );
 
-            // There is no need to leave anything longer than a command can take
-            // This prevents malicious clients from sending gibberish and the buffer not getting drained
-            leftover_bytes_in_buffer = min(leftover_bytes_in_buffer, parser_lookahead);
-
             if leftover_bytes_in_buffer > 0 {
                 // We need to move the leftover bytes to the beginning of the buffer so that the next loop iteration con work on them
-                buffer.copy_within(
-                    last_byte_parsed + 1..last_byte_parsed + 1 + leftover_bytes_in_buffer,
-                    0,
-                );
+                buffer.copy_within(leftover_start..data_end, 0);
             }
         }
+    }
+
+    // Everything we read since the last event, which is all of it if the connection was short
+    if statistics_bytes_read > 0 {
+        statistics_tx
+            .send(StatisticsEvent::BytesRead {
+                ip,
+                bytes: statistics_bytes_read,
+            })
+            .await
+            .context(STATISTICS_SEND_ERR)?;
     }
 
     statistics_tx

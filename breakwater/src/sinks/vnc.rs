@@ -16,6 +16,7 @@ use tokio::{
     sync::{broadcast, mpsc},
     time,
 };
+use tracing::instrument;
 use vncserver::{
     RfbScreenInfoPtr, rfb_framebuffer_malloc, rfb_get_screen, rfb_init_server,
     rfb_mark_rect_as_modified, rfb_run_event_loop,
@@ -23,9 +24,7 @@ use vncserver::{
 
 use crate::{
     sinks::{DisplaySink, DisplaySinkType, Sink},
-    statistics::{
-        STATISTICS_INFO_RECV_ERR, STATISTICS_SEND_ERR, StatisticsEvent, StatisticsInformationEvent,
-    },
+    statistics::{STATISTICS_SEND_ERR, StatisticsEvent, StatisticsInformationEvent},
 };
 
 const STATS_HEIGHT: usize = 35;
@@ -87,6 +86,13 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> VncSink<'_, FB> {
         statistics_information_rx: broadcast::Receiver<StatisticsInformationEvent>,
         terminate_signal_rx: broadcast::Receiver<()>,
     ) -> eyre::Result<Self> {
+        ensure!(
+            fb.get_height() > STATS_HEIGHT,
+            "the VNC sink needs a canvas height of at least {} pixels, \
+            as the statistics cover the lowest {STATS_HEIGHT}",
+            STATS_HEIGHT + 1
+        );
+
         // We ship our own copy of Arial.ttf, so that users don't need to download and provide it
         let font = if font.as_str() == "Arial.ttf" {
             let font_bytes = include_bytes!("../../../Arial.ttf");
@@ -127,7 +133,10 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> VncSink<'_, FB> {
             }
         }
 
-        rfb_framebuffer_malloc(screen, (fb.get_size() * 4/* bytes per pixel */) as u64);
+        let fb_bytes = fb.get_size() * FB_BYTES_PER_PIXEL;
+        rfb_framebuffer_malloc(screen, fb_bytes as u64);
+        // The memory is uninitialized, and clients can connect before we draw the first frame
+        unsafe { (*screen).frameBuffer.write_bytes(0, fb_bytes) };
         rfb_init_server(screen);
         rfb_run_event_loop(screen, 1, 1);
 
@@ -159,6 +168,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySinkType<FB> for Vn
 
 #[async_trait]
 impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for VncSink<'_, FB> {
+    #[instrument(skip(self), err)]
     async fn run(&mut self) -> eyre::Result<()> {
         let vnc_fb_slice: &mut [u8] = unsafe {
             slice::from_raw_parts_mut(
@@ -196,11 +206,9 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for VncSin
                 .await
                 .context(STATISTICS_SEND_ERR)?;
 
-            if !self.statistics_information_rx.is_empty() {
-                let statistics_information_event = self
-                    .statistics_information_rx
-                    .try_recv()
-                    .context(STATISTICS_INFO_RECV_ERR)?;
+            // This also ignores the error if we fell behind on statistics events, as we continue with the
+            // next one in the next frame.
+            if let Ok(statistics_information_event) = self.statistics_information_rx.try_recv() {
                 self.display_stats(&statistics_information_event);
             }
 
@@ -327,4 +335,102 @@ pub fn vnc_listen_addresses_v4_v6(
                 Ok((v4, Some(addr)))
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use breakwater_parser::SimpleFrameBuffer;
+    use rstest::rstest;
+
+    use super::*;
+
+    fn cli_args() -> VncSinkCliArgs {
+        VncSinkCliArgs {
+            // The tests don't need a client, so don't listen on any port
+            vnc_listen_addresses: vec![],
+            text: String::new(),
+            font: "Arial.ttf".to_owned(),
+        }
+    }
+
+    #[rstest]
+    #[case(STATS_HEIGHT, false)]
+    #[case(STATS_HEIGHT + 1, true)]
+    fn needs_space_for_the_canvas(#[case] height: usize, #[case] valid: bool) {
+        let (statistics_tx, _statistics_rx) = mpsc::channel(1);
+        let (_statistics_information_tx, statistics_information_rx) = broadcast::channel(1);
+        let (_terminate_signal_tx, terminate_signal_rx) = broadcast::channel(1);
+
+        let result = VncSink::new(
+            Arc::new(SimpleFrameBuffer::new(64, height)),
+            &cli_args(),
+            30,
+            statistics_tx,
+            statistics_information_rx,
+            terminate_signal_rx,
+        );
+
+        assert_eq!(result.is_ok(), valid);
+    }
+
+    #[test]
+    fn framebuffer_starts_black() {
+        let (statistics_tx, _statistics_rx) = mpsc::channel(1);
+        let (_statistics_information_tx, statistics_information_rx) = broadcast::channel(1);
+        let (_terminate_signal_tx, terminate_signal_rx) = broadcast::channel(1);
+        let fb = Arc::new(SimpleFrameBuffer::new(64, 64));
+
+        let sink = VncSink::new(
+            fb.clone(),
+            &cli_args(),
+            30,
+            statistics_tx,
+            statistics_information_rx,
+            terminate_signal_rx,
+        )
+        .expect("the VNC sink should start");
+
+        let vnc_fb = unsafe {
+            slice::from_raw_parts(
+                (*sink.screen).frameBuffer as *const u8,
+                fb.get_size() * FB_BYTES_PER_PIXEL,
+            )
+        };
+        assert!(vnc_fb.iter().all(|byte| *byte == 0));
+    }
+
+    #[tokio::test]
+    async fn keeps_running_if_lagged() {
+        let (statistics_tx, mut statistics_rx) = mpsc::channel(1);
+        let (statistics_information_tx, statistics_information_rx) = broadcast::channel(1);
+        let (terminate_signal_tx, terminate_signal_rx) = broadcast::channel(1);
+        let mut sink = VncSink::new(
+            Arc::new(SimpleFrameBuffer::new(64, 64)),
+            &cli_args(),
+            30,
+            statistics_tx,
+            statistics_information_rx,
+            terminate_signal_rx,
+        )
+        .expect("the VNC sink should start");
+
+        // The channel only has space for a single event, so the sink misses the first one
+        for _ in 0..2 {
+            statistics_information_tx
+                .send(StatisticsInformationEvent::default())
+                .expect("the sink still has the receiver");
+        }
+
+        // The sink reports every rendered frame. Stop it after the second one, so that it had the
+        // chance to read the statistics twice.
+        let (result, ()) = tokio::join!(async move { sink.run().await }, async {
+            for _ in 0..2 {
+                statistics_rx.recv().await;
+            }
+            // Fails if the sink already stopped, `result` contains the reason
+            let _ = terminate_signal_tx.send(());
+        });
+
+        result.expect("the sink should run until it is terminated");
+    }
 }

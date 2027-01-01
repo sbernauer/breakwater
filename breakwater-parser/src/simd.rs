@@ -115,8 +115,6 @@ fn parse_simd<S: Simd, FB: FrameBuffer>(
     // call, so computing it per write would just waste throughput on the hot path.
     let current_ts = parser.fb.current_ts();
 
-    let mut last_byte_parsed = 0;
-
     // Only lines ending before this are parsed, the lookahead guarantees all reads stay in bounds
     let loop_end = buffer.len().saturating_sub(PARSER_LOOKAHEAD);
     let mut line_start = 0;
@@ -193,11 +191,9 @@ fn parse_simd<S: Simd, FB: FrameBuffer>(
             };
         }
 
-        if newline_count > 0 {
-            last_byte_parsed = line_start - 1;
-        }
         chunk_start = chunk_end;
     }
+    let mut bytes_parsed = line_start;
 
     // The last line might miss its newline, e.g. a client sending `SIZE` and waiting for the
     // answer. Only take the text commands from it, a `PX` command could still be incomplete.
@@ -211,13 +207,13 @@ fn parse_simd<S: Simd, FB: FrameBuffer>(
             &mut parser.help_count,
             response,
         ) {
-            last_byte_parsed = line_start + 3;
+            bytes_parsed += 4; // Length of `HELP` and `SIZE`
         }
     }
 
     parser.offsets = offsets.into();
 
-    last_byte_parsed
+    bytes_parsed
 }
 
 /// Stage 1: Writes the offsets of the newlines in the 64 byte block at `block` (relative to
@@ -509,8 +505,7 @@ fn parse_rgba(color: &[u8]) -> Option<u32> {
 }
 
 /// Blends `rgba` over the current pixel, with exactly the formula of `OriginalParser` so both stay
-/// comparable. That includes its bug of reading the channels of the current pixel one byte off
-/// (`>> 24/16/8` instead of `>> 16/8/0`).
+/// comparable
 #[cfg(feature = "alpha")]
 fn blend_pixel<FB: FrameBuffer>(fb: &FB, x: usize, y: usize, rgba: u32, ts: FB::Timestamp) {
     let alpha = (rgba >> 24) & 0xff;
@@ -523,7 +518,7 @@ fn blend_pixel<FB: FrameBuffer>(fb: &FB, x: usize, y: usize, rgba: u32, ts: FB::
 
     let alpha_comp = 0xff - alpha;
     let blend = |shift: u32| {
-        let current = (current >> (shift + 8)) & 0xff;
+        let current = (current >> shift) & 0xff;
         let new = (rgba >> shift) & 0xff;
         ((current * alpha_comp + new * alpha) / 0xff) << shift
     };

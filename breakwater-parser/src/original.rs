@@ -34,6 +34,9 @@ pub(crate) const HELP_PATTERN: u64 = string_to_number(b"HELP\0\0\0\0");
 #[cfg(feature = "binary-sync-pixels")]
 pub(crate) const PXMULTI_PATTERN: u64 = string_to_number(b"PXMULTI\0");
 
+/// Length of the `PB` command, it has no newline at the end
+pub(crate) const PB_COMMAND_LEN: usize = "PBxxyyrgba".len();
+
 pub struct OriginalParser<FB: FrameBuffer> {
     connection_x_offset: usize,
     connection_y_offset: usize,
@@ -96,7 +99,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
         // call, so computing it per write would just waste throughput on the hot path.
         let current_ts = self.fb.current_ts();
 
-        let mut last_byte_parsed = 0;
+        let mut bytes_parsed = 0;
 
         let mut i = 0; // We can't use a for loop here because Rust don't lets use skip characters by incrementing i
         let loop_end = buffer.len().saturating_sub(PARSER_LOOKAHEAD); // Let's extract the .len() call and the subtraction into it's own variable so we only compute it once
@@ -112,7 +115,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                         core::slice::from_raw_parts(buffer.as_ptr(), remaining.bytes_remaining)
                     });
                 i += remaining.bytes_remaining;
-                last_byte_parsed = i;
+                bytes_parsed = i;
                 self.remaining_pixel_sync = None;
             } else {
                 // The client requested to write more bytes that are currently in the buffer, we need to remember
@@ -134,9 +137,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                 });
 
                 // Nothing to do left, we can early return
-                // I have absolutely no idea why we need to subtract 1 here, but it is what it is. At least we have
-                // tests for this madness :)
-                return i + pixel_bytes.saturating_sub(1);
+                return i + pixel_bytes;
             }
         }
 
@@ -161,8 +162,8 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                         // Must be followed by 6 bytes RGB and newline or ...
                         if unsafe { *buffer.get_unchecked(i + 6) } == b'\n' {
-                            last_byte_parsed = i + 6;
                             i += 7; // We can advance one byte more than normal as we use continue and therefore not get incremented at the end of the loop
+                            bytes_parsed = i;
 
                             let rgba: u32 = simd_unhex(simd, unsafe { buffer.as_ptr().add(i - 7) });
 
@@ -173,8 +174,8 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                         // ... or must be followed by 8 bytes RGBA and newline
                         #[cfg(not(feature = "alpha"))]
                         if unsafe { *buffer.get_unchecked(i + 8) } == b'\n' {
-                            last_byte_parsed = i + 8;
                             i += 9; // We can advance one byte more than normal as we use continue and therefore not get incremented at the end of the loop
+                            bytes_parsed = i;
 
                             let rgba: u32 = simd_unhex(simd, unsafe { buffer.as_ptr().add(i - 9) });
 
@@ -183,8 +184,8 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                         }
                         #[cfg(feature = "alpha")]
                         if unsafe { *buffer.get_unchecked(i + 8) } == b'\n' {
-                            last_byte_parsed = i + 8;
                             i += 9; // We can advance one byte more than normal as we use continue and therefore not get incremented at the end of the loop
+                            bytes_parsed = i;
 
                             let rgba = simd_unhex(simd, unsafe { buffer.as_ptr().add(i - 9) });
 
@@ -201,11 +202,10 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                             let blue = rgba & 0xff;
 
                             let red: u32 =
-                                (((current >> 24) & 0xff) * alpha_comp + red * alpha) / 0xff;
+                                (((current >> 16) & 0xff) * alpha_comp + red * alpha) / 0xff;
                             let green: u32 =
-                                (((current >> 16) & 0xff) * alpha_comp + green * alpha) / 0xff;
-                            let blue: u32 =
-                                (((current >> 8) & 0xff) * alpha_comp + blue * alpha) / 0xff;
+                                (((current >> 8) & 0xff) * alpha_comp + green * alpha) / 0xff;
+                            let blue: u32 = ((current & 0xff) * alpha_comp + blue * alpha) / 0xff;
 
                             self.fb.set(
                                 x,
@@ -218,8 +218,8 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                         // ... for the efficient/lazy clients
                         if unsafe { *buffer.get_unchecked(i + 2) } == b'\n' {
-                            last_byte_parsed = i + 2;
                             i += 3; // We can advance one byte more than normal as we use continue and therefore not get incremented at the end of the loop
+                            bytes_parsed = i;
 
                             let base =
                                 simd_unhex(simd, unsafe { buffer.as_ptr().add(i - 3) }) & 0xff;
@@ -234,8 +234,8 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                     // End of command to read Pixel value
                     if unsafe { *buffer.get_unchecked(i) } == b'\n' {
-                        last_byte_parsed = i;
                         i += 1;
+                        bytes_parsed = i;
                         if let Some(rgb) = self.fb.get(x, y) {
                             response.extend_from_slice(
                                 format!(
@@ -251,9 +251,17 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                         continue;
                     }
                 }
+
+                // Invalid command. We might already be at the next one, so don't skip a character.
+                continue;
             }
             #[cfg(feature = "binary-set-pixel")]
             if current_command & 0x0000_ffff == PB_PATTERN {
+                // The rest of the command is still missing, keep it for the next call
+                if loop_end - i < PB_COMMAND_LEN {
+                    return i;
+                }
+
                 let command_bytes =
                     unsafe { (buffer.as_ptr().add(i + 2) as *const u64).read_unaligned() };
 
@@ -264,9 +272,8 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                 // TODO: Support alpha channel (behind alpha feature flag)
                 self.fb
                     .set(x as usize, y as usize, rgba | 0xff00_0000, current_ts);
-                //                 P   B   XX  YY  RGBA
-                last_byte_parsed = i + 1 + 2 + 2 + 4;
-                i += 10;
+                i += PB_COMMAND_LEN;
+                bytes_parsed = i;
                 continue;
             }
             #[cfg(feature = "binary-sync-pixels")]
@@ -289,7 +296,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                         });
 
                     i += len_in_bytes;
-                    last_byte_parsed = i;
+                    bytes_parsed = i;
                     continue;
                 }
 
@@ -309,9 +316,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                 });
 
                 // Nothing to do left, we can early return
-                // I have absolutely no idea why we need to subtract 1 here, but it is what it is. At least we have
-                // tests for this madness :)
-                return i + pixel_bytes.saturating_sub(1);
+                return i + pixel_bytes;
             }
             if current_command & 0x00ff_ffff_ffff_ffff == OFFSET_PATTERN {
                 i += 7;
@@ -320,15 +325,18 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                 // End of command to set offset
                 if present && unsafe { *buffer.get_unchecked(i) } == b'\n' {
-                    last_byte_parsed = i;
+                    i += 1;
+                    bytes_parsed = i;
                     self.connection_x_offset = x;
                     self.connection_y_offset = y;
-                    continue;
                 }
+
+                // If the command was invalid, we might already be at the next one, so don't skip a character.
+                continue;
             }
             if current_command & 0xffff_ffff == SIZE_PATTERN {
                 i += 4;
-                last_byte_parsed = i + 1;
+                bytes_parsed = i;
 
                 response.extend_from_slice(
                     format!("SIZE {} {}\n", self.fb.get_width(), self.fb.get_height()).as_bytes(),
@@ -337,7 +345,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
             }
             if current_command & 0xffff_ffff == HELP_PATTERN {
                 i += 4;
-                last_byte_parsed = i + 1;
+                bytes_parsed = i;
 
                 match self.help_count {
                     0..MAX_HELP_CALLS_PER_CONNECTION => {
@@ -358,8 +366,7 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
             i += 1;
         }
 
-        last_byte_parsed
-        // last_byte_parsed.saturating_sub(1)
+        bytes_parsed
     }
 }
 
