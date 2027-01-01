@@ -592,6 +592,36 @@ async fn test_client_disconnects_before_response(
     );
 }
 
+/// The bytes read since the last statistics event must not get lost when the connection closes
+#[rstest]
+#[tokio::test]
+async fn test_all_bytes_are_counted(
+    fb: Arc<SharedMemoryFrameBuffer>,
+    statistics_channel: (
+        mpsc::Sender<StatisticsEvent>,
+        mpsc::Receiver<StatisticsEvent>,
+    ),
+) {
+    let (statistics_tx, mut statistics_rx) = statistics_channel;
+    let input = "PX 0 0 ffffff\n".repeat(1000);
+
+    run_connection(
+        ParserImplementation::Original,
+        MockTcpStream::from_string(&input),
+        fb,
+        statistics_tx,
+    )
+    .await;
+
+    let mut counted = 0;
+    while let Some(event) = statistics_rx.recv().await {
+        if let StatisticsEvent::BytesRead { bytes, .. } = event {
+            counted += bytes;
+        }
+    }
+    assert_eq!(counted, input.len() as u64);
+}
+
 async fn assert_returns(parser: ParserImplementation, input: &[u8], expected: &str) {
     let mut stream = MockTcpStream::from_bytes(input.to_owned());
     run_connection(parser, &mut stream, fb(), statistics_channel().0).await;

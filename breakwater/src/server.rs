@@ -314,6 +314,17 @@ pub async fn handle_connection(
         }
     }
 
+    // Everything we read since the last event, which is all of it if the connection was short
+    if statistics_bytes_read > 0 {
+        statistics_tx
+            .send(StatisticsEvent::BytesRead {
+                ip,
+                bytes: statistics_bytes_read,
+            })
+            .await
+            .context(STATISTICS_SEND_ERR)?;
+    }
+
     statistics_tx
         .send(StatisticsEvent::ConnectionClosed { ip })
         .await

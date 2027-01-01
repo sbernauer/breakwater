@@ -43,6 +43,8 @@ All notable changes to this project will be documented in this file.
   The ffmpeg sink now needs ffmpeg 6.0 or newer.
 - Keep the existing statistics save file intact if saving fails midway, e.g. because the disk is full, or if breakwater gets killed while saving ([#136]).
   Previously, the file was cut off and breakwater refused to start with it.
+- Count all bytes a client sent in the statistics ([#137]).
+  Previously, up to 250 ms of traffic could be missing per connection, and connections shorter than that weren't counted at all.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -57,6 +59,7 @@ All notable changes to this project will be documented in this file.
 [#134]: https://github.com/sbernauer/breakwater/pull/134
 [#135]: https://github.com/sbernauer/breakwater/pull/135
 [#136]: https://github.com/sbernauer/breakwater/pull/136
+[#137]: https://github.com/sbernauer/breakwater/pull/137
 
 ## [0.24.0] - 2026-12-29
 
