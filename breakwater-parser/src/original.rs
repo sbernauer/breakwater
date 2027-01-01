@@ -252,6 +252,9 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                         continue;
                     }
                 }
+
+                // Invalid command. We might already be at the next one, so don't skip a character.
+                continue;
             }
             #[cfg(feature = "binary-set-pixel")]
             if current_command & 0x0000_ffff == PB_PATTERN {
@@ -327,8 +330,10 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                     bytes_parsed = i;
                     self.connection_x_offset = x;
                     self.connection_y_offset = y;
-                    continue;
                 }
+
+                // If the command was invalid, we might already be at the next one, so don't skip a character.
+                continue;
             }
             if current_command & 0xffff_ffff == SIZE_PATTERN {
                 i += 4;
