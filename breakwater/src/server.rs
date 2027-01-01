@@ -2,6 +2,7 @@ use std::{
     cmp::max,
     collections::{HashMap, hash_map::Entry},
     fmt::{Debug, Display},
+    io,
     net::IpAddr,
     sync::Arc,
     time::Duration,
@@ -18,6 +19,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, ToSocketAddrs},
     sync::mpsc,
+    task::JoinSet,
     time::Instant,
 };
 use tokio_stream::wrappers::TcpListenerStream;
@@ -47,6 +49,8 @@ pub struct Server<FB: FrameBuffer> {
     connections_per_ip: HashMap<IpAddr, u64>,
     max_connections_per_ip: Option<u64>,
     parser: ParserImplementation,
+    /// The client connection tasks. Dropping the server aborts them.
+    connections: JoinSet<()>,
 }
 
 impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
@@ -82,7 +86,17 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
             connections_per_ip: HashMap::new(),
             max_connections_per_ip,
             parser,
+            connections: JoinSet::new(),
         })
+    }
+
+    /// The addresses the server listens on, e.g. to find out which port the OS picked for port 0.
+    #[cfg(test)]
+    pub(crate) fn local_addrs(&self) -> io::Result<Vec<std::net::SocketAddr>> {
+        self.incoming_connections
+            .iter()
+            .map(|listener| listener.as_ref().local_addr())
+            .collect()
     }
 
     pub async fn start(&mut self) -> eyre::Result<()> {
@@ -93,6 +107,20 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
         while let Some(connection) = self.incoming_connections.next().await {
             let mut stream = match connection {
                 Ok(connection) => connection,
+                // Only this connection failed (e.g. the client reset it before we accepted it), so
+                // the next one can be accepted right away. Only log at debug level, as clients can
+                // trigger this at will.
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    tracing::debug!(?err, "failed to accept new client connection");
+                    continue;
+                }
                 Err(err) => {
                     tracing::error!(?err, "failed to accept new client connection");
                     tokio::time::sleep(ACCEPT_ERROR_DELAY).await;
@@ -111,14 +139,18 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                 }
             }
 
+            // The JoinSet keeps finished tasks until they are joined, so reap them here
+            while self.connections.try_join_next().is_some() {}
+
             let ip = match stream.peer_addr() {
                 // If you connect via IPv4 you often show up as embedded inside an IPv6 address
                 // Extracting the embedded information here, so we get the real (TM) address
                 Ok(addr) => addr.ip().to_canonical(),
                 // E.g. the client already reset the connection. There is nothing left to shut down, and
-                // dropping `stream` closes the socket.
+                // dropping `stream` closes the socket. Only log at debug level, as clients can trigger
+                // this at will.
                 Err(err) => {
-                    tracing::error!(
+                    tracing::debug!(
                         ?err,
                         "failed to get peer ip of new client connection, dropping it"
                     );
@@ -153,6 +185,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
             // parser in the same function.
             match self.parser {
                 ParserImplementation::Original => spawn_connection(
+                    &mut self.connections,
                     stream,
                     ip,
                     OriginalParser::new(fb),
@@ -161,6 +194,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                     connection_dropped_tx,
                 ),
                 ParserImplementation::Refactored => spawn_connection(
+                    &mut self.connections,
                     stream,
                     ip,
                     RefactoredParser::new(fb),
@@ -169,6 +203,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
                     connection_dropped_tx,
                 ),
                 ParserImplementation::Simd => spawn_connection(
+                    &mut self.connections,
                     stream,
                     ip,
                     SimdParser::new(fb),
@@ -184,6 +219,7 @@ impl<FB: OriginalParserFrameBuffer + Send + Sync + 'static> Server<FB> {
 }
 
 fn spawn_connection(
+    connections: &mut JoinSet<()>,
     stream: TcpStream,
     ip: IpAddr,
     parser: impl Parser + Send + 'static,
@@ -191,7 +227,7 @@ fn spawn_connection(
     network_buffer_size: usize,
     connection_dropped_tx: Option<mpsc::UnboundedSender<IpAddr>>,
 ) {
-    tokio::spawn(async move {
+    connections.spawn(async move {
         if let Err(error) = handle_connection(
             stream,
             ip,

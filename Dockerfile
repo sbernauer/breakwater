@@ -9,6 +9,7 @@ COPY breakwater-parser/ breakwater-parser/
 COPY breakwater-parser-c-bindings/ breakwater-parser-c-bindings/
 COPY breakwater-egui-overlay/ breakwater-egui-overlay/
 COPY breakwater/ breakwater/
+COPY breakwater-deich/ breakwater-deich/
 COPY Cargo.toml .
 COPY Cargo.lock .
 COPY rust-toolchain.toml .
@@ -17,7 +18,7 @@ COPY Arial.ttf .
 # * We can always build with vnc server support as the docker image contains all needed dependencies in any case
 # * While the "native-display" feature compiles successfully, we'd rather not offer the CLI option, as it might cause
 #   users to think it should work (which it doesn't). So let's not enable that feature
-RUN cargo build --release --no-default-features --features prometheus,vnc,web,binary-set-pixel
+RUN cargo build --release --package breakwater --no-default-features --features prometheus,vnc,web,binary-set-pixel
 
 FROM debian:trixie-slim AS final
 RUN apt-get update && \
