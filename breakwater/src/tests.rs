@@ -471,6 +471,26 @@ async fn test_binary_sync_pixels_larger_than_buffer<FB: OriginalParserFrameBuffe
     assert_eq!(expected, stream.get_output());
 }
 
+/// An invalid command must not prevent the command in the next line from being executed
+#[rstest]
+#[case::pixel_without_y("PX 12\n")]
+#[case::pixel_without_coordinates("PX \n")]
+#[case::offset_without_y("OFFSET 12\n")]
+#[case::offset_without_coordinates("OFFSET \n")]
+#[tokio::test]
+async fn test_command_after_invalid_command(
+    #[case] invalid: &str,
+    #[values(
+        ParserImplementation::Original,
+        ParserImplementation::Refactored,
+        ParserImplementation::Simd
+    )]
+    parser: ParserImplementation,
+) {
+    let input = format!("{invalid}PX 0 0 ffffff\nPX 0 0\n");
+    assert_returns(parser, input.as_bytes(), "PX 0 0 ffffff\n").await;
+}
+
 #[rstest]
 #[case("PX 0 0 ffffff\nPX 0 0\n", "PX 0 0 ffffff\n")]
 #[case("SIZE\nPX 0 0 ffffff\nPX 0 0\n", "SIZE 640 480\nPX 0 0 ffffff\n")]
