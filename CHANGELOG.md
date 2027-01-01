@@ -57,6 +57,7 @@ All notable changes to this project will be documented in this file.
   Previously, it always stayed black.
 - Stop breakwater when the window of the winit sink is closed, as the egui sink already does ([#143]).
   Previously, the close button did nothing.
+- Don't draw wrong pixels if the header of a `PXMULTI` command is split across two reads ([#144]).
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -78,6 +79,7 @@ All notable changes to this project will be documented in this file.
 [#141]: https://github.com/sbernauer/breakwater/pull/141
 [#142]: https://github.com/sbernauer/breakwater/pull/142
 [#143]: https://github.com/sbernauer/breakwater/pull/143
+[#144]: https://github.com/sbernauer/breakwater/pull/144
 
 ## [0.24.0] - 2026-12-29
 
