@@ -4,10 +4,21 @@ use async_trait::async_trait;
 use breakwater_parser::{FrameBuffer, PixelColorBytes};
 use chrono::Local;
 use color_eyre::eyre::{self, Context, bail};
-use tokio::{io::AsyncWriteExt, process::Command, sync::broadcast, time};
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, ChildStdin, Command},
+    sync::broadcast,
+    time,
+};
 use tracing::instrument;
 
 use crate::sinks::{DisplaySink, DisplaySinkType, Sink};
+
+/// How long ffmpeg may take to encode the remaining frames and finish the video during shutdown
+const FFMPEG_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The exit code of ffmpeg if it was stopped by a signal. It still finishes the video in this case.
+const FFMPEG_EXIT_CODE_SIGNAL: i32 = 255;
 
 #[derive(Clone, Debug, clap::Args)]
 #[command(next_help_heading = "ffmpeg sink options")]
@@ -41,6 +52,9 @@ pub struct FfmpegSink<FB: FrameBuffer + PixelColorBytes> {
     fb: Arc<FB>,
     fps: u32,
     terminate_signal_rx: broadcast::Receiver<()>,
+    /// Starts the [`FFMPEG_EXIT_TIMEOUT`]. A receiver only gets the signals sent after its creation, so
+    /// this can't be created later on.
+    timeout_terminate_signal_rx: broadcast::Receiver<()>,
 }
 
 impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> FfmpegSink<FB> {
@@ -55,6 +69,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> FfmpegSink<FB> {
             cli_args: cli_args.clone(),
             fb,
             fps,
+            timeout_terminate_signal_rx: terminate_signal_rx.resubscribe(),
             terminate_signal_rx,
         }
     }
@@ -75,6 +90,10 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for Ffmpeg
             .into_iter()
             .flat_map(|(arg, value)| [format!("-{arg}"), value])
             .collect();
+        // The silent audio never ends, so without `-shortest` ffmpeg would keep running after the last
+        // frame. By default, it buffers up to 10 seconds for that, which makes live streams stall.
+        // Without any buffer, the audio can end before the video.
+        ffmpeg_args.extend(["-shortest", "-shortest_buf_duration", "0.1"].map(str::to_owned));
 
         #[expect(clippy::redundant_else)]
         match &self.cli_args.rtmp_address {
@@ -130,62 +149,78 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for Ffmpeg
 
         let ffmpeg_command = format!("ffmpeg {}", ffmpeg_args.join(" "));
         tracing::debug!(command = ffmpeg_command, "executing ffmpeg");
-        let mut command = Command::new("ffmpeg")
+        let mut command = Command::new("ffmpeg");
+        command
             .kill_on_drop(false)
             .args(ffmpeg_args.clone())
-            .stdin(Stdio::piped())
+            .stdin(Stdio::piped());
+        // Ctrl+C sends SIGINT to the whole process group. Keep ffmpeg out of it, as pressing Ctrl+C
+        // twice would make the recording unreadable.
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut ffmpeg = command
             .spawn()
             .with_context(|| format!("failed to start ffmpeg command '{ffmpeg_command}'"))?;
 
-        let mut stdin = command
-            .stdin
-            .take()
-            .expect("child did not have a handle to stdin");
-
-        let mut interval = time::interval(Duration::from_micros(1_000_000 / u64::from(self.fps)));
-        loop {
-            if self.terminate_signal_rx.try_recv().is_ok() {
-                // Normally we would send SIGINT to ffmpeg and let the process shutdown gracefully and afterwards call
-                // `command.wait().await`. Hopever using the `nix` crate to send a `SIGINT` resulted in ffmpeg
-                // [2024-05-14T21:35:25Z TRACE breakwater::sinks::ffmpeg] Sending SIGINT to ffmpeg process with pid 58786
-                // [out#0/mp4 @ 0x1048740] Error writing trailer: Immediate exit requested
-                //
-                // As you can see this also corrupted the output mp4 :(
-                // So instead we let the process running here and let the kernel clean up (?), which seems to work (?)
-
-                // trace!("Killing ffmpeg process");
-
-                // if cfg!(target_os = "linux") {
-                //     if let Some(pid) = command.id() {
-                //         trace!("Sending SIGINT to ffmpeg process with pid {pid}");
-                //         nix::sys::signal::kill(
-                //             nix::unistd::Pid::from_raw(pid.try_into().unwrap()),
-                //             nix::sys::signal::Signal::SIGINT,
-                //         )
-                //         .unwrap();
-                //     } else {
-                //         error!("The ffmpeg process had no PID, so I could not kill it. Will let tokio kill it instead");
-                //         command.start_kill().unwrap();
-                //     }
-                // } else {
-                //     trace!("As I'm not on Linux, YOLO-ing it by letting tokio kill it ");
-                //     command.start_kill().unwrap();
-                // }
-
-                // let start = Instant::now();
-                // command.wait().await.unwrap();
-                // trace!("Killied ffmpeg process in {:?}", start.elapsed());
-
-                return Ok(());
+        let timeout_terminate_signal_rx = &mut self.timeout_terminate_signal_rx;
+        let shutdown_timeout = async {
+            let _ = timeout_terminate_signal_rx.recv().await;
+            tracing::info!("waiting for ffmpeg to finish the video");
+            time::sleep(FFMPEG_EXIT_TIMEOUT).await;
+        };
+        tokio::select! {
+            result = feed_ffmpeg(&mut ffmpeg, &*self.fb, self.fps, &mut self.terminate_signal_rx) => result,
+            () = shutdown_timeout => {
+                // Killing ffmpeg would make a recording unreadable, so let it continue on its own
+                if self.cli_args.rtmp_address.is_some() {
+                    ffmpeg.kill().await.context("failed to kill ffmpeg")?;
+                }
+                bail!("ffmpeg didn't finish within {FFMPEG_EXIT_TIMEOUT:?}");
             }
-            let bytes = self.fb.pixel_color_bytes();
-            stdin
-                .write_all(bytes)
-                .await
-                .context("failed to write to ffmpeg stdin")?;
-            interval.tick().await;
         }
     }
+}
+
+/// Sends frames to ffmpeg until the shutdown, then waits until it finished the video.
+async fn feed_ffmpeg<FB: FrameBuffer + PixelColorBytes>(
+    ffmpeg: &mut Child,
+    fb: &FB,
+    fps: u32,
+    terminate_signal_rx: &mut broadcast::Receiver<()>,
+) -> eyre::Result<()> {
+    let mut stdin = ffmpeg
+        .stdin
+        .take()
+        .expect("child did not have a handle to stdin");
+
+    let mut interval = time::interval(Duration::from_micros(1_000_000 / u64::from(fps)));
+    while terminate_signal_rx.try_recv().is_err() {
+        if let Err(error) = stdin.write_all(fb.pixel_color_bytes()).await {
+            // systemd stops ffmpeg as well, and it can exit before we get to know about the shutdown
+            if time::timeout(Duration::from_secs(1), terminate_signal_rx.recv())
+                .await
+                .is_err()
+            {
+                return Err(error).context("failed to write to ffmpeg stdin");
+            }
+            break;
+        }
+        interval.tick().await;
+    }
+
+    finish_ffmpeg(ffmpeg, stdin).await
+}
+
+/// Tells ffmpeg that there are no more frames and waits until it finished the video.
+async fn finish_ffmpeg(ffmpeg: &mut Child, stdin: ChildStdin) -> eyre::Result<()> {
+    drop(stdin);
+
+    let status = ffmpeg.wait().await.context("failed to wait for ffmpeg")?;
+    if !status.success() && status.code() != Some(FFMPEG_EXIT_CODE_SIGNAL) {
+        bail!("ffmpeg failed with {status}");
+    }
+
+    Ok(())
 }
 
 impl<FB: FrameBuffer + PixelColorBytes> FfmpegSink<FB> {
@@ -228,5 +263,29 @@ impl<FB: FrameBuffer + PixelColorBytes> FfmpegSink<FB> {
             "{video_save_folder}/pixelflut_dump_{}.mp4",
             Local::now().format("%Y-%m-%d_%H-%M-%S")
         )
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    #[case::success("exit 0", true)]
+    #[case::stopped_by_signal("exit 255", true)]
+    #[case::failure("exit 1", false)]
+    #[tokio::test]
+    async fn finish_ffmpeg_returns_exit_status(#[case] exit: &str, #[case] expected_ok: bool) {
+        // Like ffmpeg, this only exits once its stdin is closed
+        let mut ffmpeg = Command::new("sh")
+            .args(["-c", &format!("cat > /dev/null; {exit}")])
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("sh should start");
+        let stdin = ffmpeg.stdin.take().expect("stdin is piped");
+
+        assert_eq!(finish_ffmpeg(&mut ffmpeg, stdin).await.is_ok(), expected_ok);
     }
 }

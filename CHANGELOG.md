@@ -37,6 +37,10 @@ All notable changes to this project will be documented in this file.
   Previously, this happened if a read didn't contain any complete command, and right after `SIZE`, `HELP` and `PXMULTI`.
   It also happened after more than 22 bytes of invalid commands, which could draw a pixel at the wrong position as well.
   A split `PB` command drew a pixel with the wrong color or at the wrong position.
+- Wait for ffmpeg to finish the video on shutdown ([#135]).
+  Previously, recordings were unreadable if breakwater was stopped with `SIGTERM` (e.g. by `docker stop`), and outside of containers ffmpeg kept running forever.
+  Breakwater also didn't stop if ffmpeg hung, e.g. because the RTMP server didn't answer.
+  The ffmpeg sink now needs ffmpeg 6.0 or newer.
 - Keep the existing statistics save file intact if saving fails midway, e.g. because the disk is full, or if breakwater gets killed while saving ([#136]).
   Previously, the file was cut off and breakwater refused to start with it.
 
@@ -51,6 +55,7 @@ All notable changes to this project will be documented in this file.
 [#132]: https://github.com/sbernauer/breakwater/pull/132
 [#133]: https://github.com/sbernauer/breakwater/pull/133
 [#134]: https://github.com/sbernauer/breakwater/pull/134
+[#135]: https://github.com/sbernauer/breakwater/pull/135
 [#136]: https://github.com/sbernauer/breakwater/pull/136
 
 ## [0.24.0] - 2026-12-29
