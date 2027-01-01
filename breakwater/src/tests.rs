@@ -395,6 +395,18 @@ async fn test_binary_sync_pixels_in_the_middle<FB: OriginalParserFrameBuffer>(fb
 }
 
 #[cfg(feature = "binary-sync-pixels")]
+#[tokio::test]
+async fn test_empty_binary_sync_pixels_behind_last_pixel() {
+    let mut input = b"PXMULTI".to_vec();
+    input.extend(0_u16.to_le_bytes()); // x
+    input.extend(480_u16.to_le_bytes()); // y
+    input.extend(0_u32.to_le_bytes()); // length
+    input.extend(b"PX 0 0\n");
+
+    assert_returns(ParserImplementation::Original, &input, "PX 0 0 000000\n").await;
+}
+
+#[cfg(feature = "binary-sync-pixels")]
 #[rstest]
 #[tokio::test]
 /// Try painting too much pixels, so it overflows the framebuffer.
