@@ -35,6 +35,7 @@ All notable changes to this project will be documented in this file.
 - Don't show leftover memory contents to VNC viewers, e.g. before the first frame is drawn ([#133]).
 - Don't lose commands that are split across two reads from the network ([#134]).
   Previously, this happened if a read didn't contain any complete command, and right after `SIZE`, `HELP` and `PXMULTI`.
+  It also happened after more than 22 bytes of invalid commands, which could draw a pixel at the wrong position as well.
   A split `PB` command drew a pixel with the wrong color or at the wrong position.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123

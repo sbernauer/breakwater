@@ -1,5 +1,5 @@
 use std::{
-    cmp::min,
+    cmp::max,
     collections::{HashMap, hash_map::Entry},
     fmt::{Debug, Display},
     net::IpAddr,
@@ -292,7 +292,11 @@ pub async fn handle_connection(
                 response_buf.clear();
             }
 
-            leftover_bytes_in_buffer = data_end.saturating_sub(bytes_parsed);
+            // There is no need to keep more than a command can take. This prevents malicious clients from
+            // sending gibberish and the buffer not getting drained. Keep the last bytes, as they can be the
+            // start of a command.
+            let leftover_start = max(bytes_parsed, data_end.saturating_sub(parser_lookahead));
+            leftover_bytes_in_buffer = data_end.saturating_sub(leftover_start);
 
             // dbg!(
             //     buffer.len(),
@@ -303,13 +307,9 @@ pub async fn handle_connection(
             //     &buffer[buffer.len().saturating_sub(5)..]
             // );
 
-            // There is no need to leave anything longer than a command can take
-            // This prevents malicious clients from sending gibberish and the buffer not getting drained
-            leftover_bytes_in_buffer = min(leftover_bytes_in_buffer, parser_lookahead);
-
             if leftover_bytes_in_buffer > 0 {
                 // We need to move the leftover bytes to the beginning of the buffer so that the next loop iteration con work on them
-                buffer.copy_within(bytes_parsed..bytes_parsed + leftover_bytes_in_buffer, 0);
+                buffer.copy_within(leftover_start..data_end, 0);
             }
         }
     }

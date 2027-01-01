@@ -475,6 +475,16 @@ async fn test_binary_sync_pixels_larger_than_buffer<FB: OriginalParserFrameBuffe
 #[case("PX 0 0 ffffff\nPX 0 0\n", "PX 0 0 ffffff\n")]
 #[case("SIZE\nPX 0 0 ffffff\nPX 0 0\n", "SIZE 640 480\nPX 0 0 ffffff\n")]
 #[case("PX 0 0 ffffff\nSIZE\nPX 0 0\n", "SIZE 640 480\nPX 0 0 ffffff\n")]
+// Invalid commands before the split one, longer than what the server keeps for the next read
+#[case(
+    "PX -10 10 ffffff\nPX 10 -5 ffffff\nPX 7 7 ffffff\nPX 7 7\n",
+    "PX 7 7 ffffff\n"
+)]
+#[case("PX -1 0 abcdef\nPX 10 200 ffffff\nPX 10 200\n", "PX 10 200 ffffff\n")]
+#[case(
+    "this is not a pixelflut command\nPX 0 0 ffffff\nPX 0 0\n",
+    "PX 0 0 ffffff\n"
+)]
 #[tokio::test]
 async fn test_split_commands(
     #[case] input: &str,
