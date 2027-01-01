@@ -67,6 +67,8 @@ pub extern "C" fn breakwater_original_parser_parser_lookahead() -> size_t {
 
 /// Parse the given user input.
 ///
+/// Returns the number of bytes parsed. The next call must again contain all data that was not parsed.
+///
 /// Function is thread safe (I guess).
 ///
 /// Arguments:
