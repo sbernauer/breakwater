@@ -23,6 +23,17 @@ use crate::sinks::web::state::{ChatRateLimiter, WebState};
 const MAX_CHAT_NAME_LEN: usize = 20;
 const MAX_CHAT_MESSAGE_LEN: usize = 256;
 
+/// Maximum size (in bytes) of a websocket message from a client. The server keeps a message in memory
+/// until it is complete, so without a limit a few clients could use up all of it.
+///
+/// Chat messages are the only messages clients send. The additional 1 KiB is for the rest of the JSON,
+/// such as the keys.
+const MAX_CLIENT_MESSAGE_SIZE: usize =
+    (MAX_CHAT_NAME_LEN + MAX_CHAT_MESSAGE_LEN) * MAX_JSON_BYTES_PER_CHAR + 1024;
+
+/// JSON can escape a character as two UTF-16 surrogates, e.g. `\ud83d\ude00` for 😀
+const MAX_JSON_BYTES_PER_CHAR: usize = 12;
+
 /// The window over which the per-IP chat rate limit is applied.
 const CHAT_RATE_LIMIT_WINDOW: Duration = Duration::from_mins(1);
 
@@ -87,7 +98,13 @@ pub async fn ws_handler(
     // the statistics.
     let ip = who.ip().to_canonical();
 
-    ws.on_upgrade(move |socket| handle_socket(socket, ip, state))
+    limit_message_size(ws).on_upgrade(move |socket| handle_socket(socket, ip, state))
+}
+
+/// By default, clients can send messages of up to 64 MiB, in frames of up to 16 MiB
+fn limit_message_size(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+    ws.max_message_size(MAX_CLIENT_MESSAGE_SIZE)
+        .max_frame_size(MAX_CLIENT_MESSAGE_SIZE)
 }
 
 /// Serves the JSON messages (hello, statistics and chat) of one client. Frames have their own
@@ -171,7 +188,7 @@ async fn handle_socket(socket: WebSocket, ip: IpAddr, state: WebState) {
 /// The frames get a websocket of their own, so that a client can stop receiving them (e.g. while
 /// it shows something else than the canvas) and still get statistics and chat on `/ws`.
 pub async fn frames_ws_handler(ws: WebSocketUpgrade, State(state): State<WebState>) -> Response {
-    ws.on_upgrade(move |socket| handle_frames_socket(socket, state))
+    limit_message_size(ws).on_upgrade(move |socket| handle_frames_socket(socket, state))
 }
 
 /// Sends every compressed frame to the client. The frames are only encoded while at least one
@@ -294,5 +311,120 @@ fn check_rate_limit(limiter: &ChatRateLimiter, ip: IpAddr, limit: u32) -> Result
     } else {
         timestamps.push_back(now);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use axum::{Router, routing::get};
+    use rstest::rstest;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    use super::*;
+    use crate::sinks::web::state::ChatHistory;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Starts a server and opens a websocket connection to it
+    async fn connect(path: &str) -> TcpStream {
+        let state = WebState {
+            frame_tx: broadcast::channel(1).0,
+            stats_tx: broadcast::channel(1).0,
+            chat_tx: broadcast::channel(1).0,
+            chat_rate_limit: 1,
+            chat_rate_limiter: Arc::new(Mutex::new(HashMap::new())),
+            chat_history: ChatHistory::default(),
+            width: 1,
+            height: 1,
+            advertised_endpoints: Vec::new(),
+        };
+        let app = Router::new()
+            .route("/ws", get(ws_handler))
+            .route("/ws/frames", get(frames_ws_handler))
+            .with_state(state)
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free port should be available");
+        let address = listener.local_addr().expect("the listener is bound");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut stream = TcpStream::connect(address)
+            .await
+            .expect("the server is listening");
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+            Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDAwMDAwMDAwMDAwMDAwMA==\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("the server reads the request");
+        stream
+    }
+
+    /// The header of a text message. The masking key is zero, so the payload doesn't need to be masked.
+    fn message_header(len: usize) -> Vec<u8> {
+        let mut header = vec![0x81, 0xff];
+        header.extend((len as u64).to_be_bytes());
+        header.extend([0; 4]);
+        header
+    }
+
+    #[rstest]
+    #[case("/ws")]
+    #[case("/ws/frames")]
+    #[tokio::test]
+    async fn closes_connection_if_message_is_too_large(#[case] path: &str) {
+        let mut stream = connect(path).await;
+
+        // The server must not wait for the rest of the message
+        stream
+            .write_all(&message_header(MAX_CLIENT_MESSAGE_SIZE + 1))
+            .await
+            .expect("the server reads the header");
+
+        // It doesn't matter how the connection ends, so ignore errors
+        let _ = timeout(TIMEOUT, stream.read_to_end(&mut Vec::new()))
+            .await
+            .expect("the server should close the connection");
+    }
+
+    #[tokio::test]
+    async fn accepts_longest_chat_message() {
+        let mut stream = connect("/ws").await;
+
+        // No character needs more bytes than an emoji that is escaped as two UTF-16 surrogates
+        let escaped_emoji = r"\ud83d\ude00";
+        let message = format!(
+            r#"{{"type": "chat", "name": "{}", "text": "{}"}}"#,
+            escaped_emoji.repeat(MAX_CHAT_NAME_LEN),
+            escaped_emoji.repeat(MAX_CHAT_MESSAGE_LEN)
+        );
+        let mut input = message_header(message.len());
+        input.extend(message.as_bytes());
+        stream
+            .write_all(&input)
+            .await
+            .expect("the server reads the message");
+
+        let expected = "😀".repeat(MAX_CHAT_MESSAGE_LEN);
+        let mut received = Vec::new();
+        while !String::from_utf8_lossy(&received).contains(&expected) {
+            let bytes_read = timeout(TIMEOUT, stream.read_buf(&mut received))
+                .await
+                .expect("the server should send the message to everybody")
+                .expect("the connection should stay open");
+            assert_ne!(bytes_read, 0, "the server closed the connection");
+        }
     }
 }

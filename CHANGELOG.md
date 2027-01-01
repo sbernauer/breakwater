@@ -47,6 +47,8 @@ All notable changes to this project will be documented in this file.
   Previously, up to 250 ms of traffic could be missing per connection, and connections shorter than that weren't counted at all.
 - Execute the command after an invalid one when using the `original` parser, which is the default ([#138]).
   Previously, it was ignored if the invalid command had no y coordinate, e.g. `PX 12` or `OFFSET 12`.
+- Limit the size of websocket messages from clients of the web sink to what a chat message needs ([#140]).
+  Previously, they could be up to 64 MiB large, and the server kept them in memory until they were complete.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -63,6 +65,7 @@ All notable changes to this project will be documented in this file.
 [#136]: https://github.com/sbernauer/breakwater/pull/136
 [#137]: https://github.com/sbernauer/breakwater/pull/137
 [#138]: https://github.com/sbernauer/breakwater/pull/138
+[#140]: https://github.com/sbernauer/breakwater/pull/140
 
 ## [0.24.0] - 2026-12-29
 
