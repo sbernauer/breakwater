@@ -16,6 +16,7 @@ use tokio::{
     sync::{broadcast, mpsc},
     time,
 };
+use tracing::instrument;
 use vncserver::{
     RfbScreenInfoPtr, rfb_framebuffer_malloc, rfb_get_screen, rfb_init_server,
     rfb_mark_rect_as_modified, rfb_run_event_loop,
@@ -167,6 +168,7 @@ impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySinkType<FB> for Vn
 
 #[async_trait]
 impl<FB: FrameBuffer + PixelColorBytes + Sync + Send> DisplaySink<FB> for VncSink<'_, FB> {
+    #[instrument(skip(self), err)]
     async fn run(&mut self) -> eyre::Result<()> {
         let vnc_fb_slice: &mut [u8] = unsafe {
             slice::from_raw_parts_mut(

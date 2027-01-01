@@ -64,7 +64,7 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
     fps: u32,
     statistics_tx: mpsc::Sender<StatisticsEvent>,
     statistics_information_rx: broadcast::Receiver<StatisticsInformationEvent>,
-) -> eyre::Result<(Vec<JoinHandle<eyre::Result<()>>>, bool)> {
+) -> eyre::Result<Vec<JoinHandle<eyre::Result<()>>>> {
     let enabled_sinks = &cli_args.enabled_sinks;
     if enabled_sinks.is_empty() {
         warn!("No sinks enabled, not displaying/serving anything");
@@ -72,7 +72,7 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
 
     let (terminate_signal_tx, terminate_signal_rx) = broadcast::channel::<()>(1);
 
-    let (sinks, ffmpeg_thread_present) = create_sinks(
+    let sinks = create_sinks(
         cli_args,
         &fb,
         advertised_endpoints,
@@ -121,7 +121,7 @@ pub async fn start_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'stat
     #[cfg(not(feature = "egui"))]
     wait_for_shutdown(terminate_signal_tx, terminate_signal_rx).await?;
 
-    Ok((sink_tasks, ffmpeg_thread_present))
+    Ok(sink_tasks)
 }
 
 /// Runs the sink in the background and signals termination once it exits.
@@ -141,9 +141,6 @@ fn spawn_sink<FB: 'static>(
 }
 
 /// Creates all the sinks the user enabled via `--enable-sink`.
-///
-/// Also returns whether the ffmpeg sink is among them, as it might leave a ffmpeg process behind
-/// during shutdown - which we want to tell the user about.
 // Several of these parameters are only consumed by feature-gated sinks, so they appear unused when those
 // features are disabled. We can't use `#[expect(...)]` here, as it would fail when all features are enabled.
 #[allow(unused_variables, clippy::unnecessary_wraps)]
@@ -155,12 +152,11 @@ fn create_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static>(
     statistics_tx: &mpsc::Sender<StatisticsEvent>,
     statistics_information_rx: &broadcast::Receiver<StatisticsInformationEvent>,
     terminate_signal_rx: &broadcast::Receiver<()>,
-) -> eyre::Result<(BoxedSinks<FB>, bool)> {
+) -> eyre::Result<BoxedSinks<FB>> {
     let enabled_sinks = &cli_args.enabled_sinks;
 
     let mut sinks = BoxedSinks::<FB>::new();
 
-    let mut ffmpeg_thread_present = false;
     if enabled_sinks.contains(&FfmpegSink::<FB>::sink_type()) {
         sinks.push(Box::new(FfmpegSink::new(
             fb.clone(),
@@ -168,7 +164,6 @@ fn create_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static>(
             fps,
             terminate_signal_rx.resubscribe(),
         )));
-        ffmpeg_thread_present = true;
     }
 
     #[cfg(feature = "winit")]
@@ -234,7 +229,7 @@ fn create_sinks<FB: FrameBuffer + PixelColorBytes + Send + Sync + 'static>(
         }
     }
 
-    Ok((sinks, ffmpeg_thread_present))
+    Ok(sinks)
 }
 
 /// Blocks until either the user requests a shutdown via Ctrl+C or `SIGTERM`, or one of the sinks
