@@ -51,6 +51,8 @@ All notable changes to this project will be documented in this file.
   Previously, the color channels were mixed up, e.g. half transparent blue over red resulted in pure blue.
 - Limit the size of websocket messages from clients of the web sink to what a chat message needs ([#140]).
   Previously, they could be up to 64 MiB large, and the server kept them in memory until they were complete.
+- Refuse to start if the VNC sink can't listen on one of its addresses, e.g. because the port is already in use ([#141]).
+  Previously, breakwater kept running without the VNC server.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -69,6 +71,7 @@ All notable changes to this project will be documented in this file.
 [#138]: https://github.com/sbernauer/breakwater/pull/138
 [#139]: https://github.com/sbernauer/breakwater/pull/139
 [#140]: https://github.com/sbernauer/breakwater/pull/140
+[#141]: https://github.com/sbernauer/breakwater/pull/141
 
 ## [0.24.0] - 2026-12-29
 
