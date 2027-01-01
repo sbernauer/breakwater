@@ -53,7 +53,8 @@ pub struct OriginalParser<FB: FrameBuffer> {
 #[cfg(feature = "binary-sync-pixels")]
 #[derive(Debug)]
 pub struct RemainingPixelSync {
-    current_index: usize,
+    /// `None` if the command exceeds the screen. In this case we only skip its pixels.
+    current_index: Option<usize>,
     bytes_remaining: usize,
 }
 
@@ -110,10 +111,11 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
             if remaining.bytes_remaining <= buffer.len() {
                 // Easy going here
-                self.fb
-                    .set_multi_from_start_index(remaining.current_index, unsafe {
+                if let Some(current_index) = remaining.current_index {
+                    self.fb.set_multi_from_start_index(current_index, unsafe {
                         core::slice::from_raw_parts(buffer.as_ptr(), remaining.bytes_remaining)
                     });
+                }
                 i += remaining.bytes_remaining;
                 bytes_parsed = i;
                 self.remaining_pixel_sync = None;
@@ -124,15 +126,15 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
                 // We need to round down to the 4 bytes of a pixel alignment
                 let pixel_bytes = buffer.len() / 4 * 4;
 
-                let mut index = remaining.current_index;
-                index += self
-                    .fb
-                    .set_multi_from_start_index(remaining.current_index, unsafe {
-                        core::slice::from_raw_parts(buffer.as_ptr(), pixel_bytes)
-                    });
+                let current_index = remaining.current_index.map(|current_index| {
+                    current_index
+                        + self.fb.set_multi_from_start_index(current_index, unsafe {
+                            core::slice::from_raw_parts(buffer.as_ptr(), pixel_bytes)
+                        })
+                });
 
                 self.remaining_pixel_sync = Some(RemainingPixelSync {
-                    current_index: index,
+                    current_index,
                     bytes_remaining: remaining.bytes_remaining.saturating_sub(pixel_bytes),
                 });
 
@@ -305,9 +307,14 @@ impl<FB: OriginalParserFrameBuffer> OriginalParser<FB> {
 
                 // The client requested to write more bytes that are currently in the buffer, we need to remember
                 // what the client is doing.
-                let mut current_index = start_x as usize + start_y as usize * self.fb.get_width();
-                current_index += self.fb.set_multi_from_start_index(current_index, unsafe {
-                    core::slice::from_raw_parts(buffer.as_ptr().add(i), pixel_bytes)
+                let start_index = start_x as usize + start_y as usize * self.fb.get_width();
+                // `set_multi` only knows the pixels we already got, so it can't check this for us
+                let exceeds_screen = start_index + len as usize > self.fb.get_size();
+                let current_index = (!exceeds_screen).then(|| {
+                    start_index
+                        + self.fb.set_multi_from_start_index(start_index, unsafe {
+                            core::slice::from_raw_parts(buffer.as_ptr().add(i), pixel_bytes)
+                        })
                 });
 
                 self.remaining_pixel_sync = Some(RemainingPixelSync {

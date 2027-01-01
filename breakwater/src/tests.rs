@@ -420,6 +420,28 @@ async fn test_binary_sync_pixels_exceeding_screen<FB: OriginalParserFrameBuffer>
 }
 
 #[cfg(feature = "binary-sync-pixels")]
+#[tokio::test]
+async fn test_split_binary_sync_pixels_exceeding_screen() {
+    let mut input = b"PXMULTI".to_vec();
+    input.extend(639_u16.to_le_bytes()); // x
+    input.extend(479_u16.to_le_bytes()); // y
+    input.extend(3_u32.to_le_bytes()); // length
+    let header_len = input.len();
+    for _ in 0..3 {
+        input.extend([0x11, 0x22, 0x33, 0]);
+    }
+    input.extend(b"PX 639 479\n");
+
+    assert_returns_if_split(
+        ParserImplementation::Original,
+        &input,
+        header_len,
+        "PX 639 479 000000\n",
+    )
+    .await;
+}
+
+#[cfg(feature = "binary-sync-pixels")]
 #[rstest]
 #[tokio::test]
 /// Try painting more pixels that fit in the buffer. This checks if the parse correctly keeps track of the command

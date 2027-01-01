@@ -51,6 +51,8 @@ All notable changes to this project will be documented in this file.
   Previously, the color channels were mixed up, e.g. half transparent blue over red resulted in pure blue.
 - Limit the size of websocket messages from clients of the web sink to what a chat message needs ([#140]).
   Previously, they could be up to 64 MiB large, and the server kept them in memory until they were complete.
+- Ignore a `PXMULTI` command that exceeds the screen, even if it is split across multiple reads ([#145]).
+  Previously, some of its pixels were still drawn.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -69,6 +71,7 @@ All notable changes to this project will be documented in this file.
 [#138]: https://github.com/sbernauer/breakwater/pull/138
 [#139]: https://github.com/sbernauer/breakwater/pull/139
 [#140]: https://github.com/sbernauer/breakwater/pull/140
+[#145]: https://github.com/sbernauer/breakwater/pull/145
 
 ## [0.24.0] - 2026-12-29
 
