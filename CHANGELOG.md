@@ -37,6 +37,8 @@ All notable changes to this project will be documented in this file.
   Previously, this happened if a read didn't contain any complete command, and right after `SIZE`, `HELP` and `PXMULTI`.
   It also happened after more than 22 bytes of invalid commands, which could draw a pixel at the wrong position as well.
   A split `PB` command drew a pixel with the wrong color or at the wrong position.
+- Keep the existing statistics save file intact if saving fails midway, e.g. because the disk is full, or if breakwater gets killed while saving ([#136]).
+  Previously, the file was cut off and breakwater refused to start with it.
 
 [#123]: https://github.com/sbernauer/breakwater/pull/123
 [#124]: https://github.com/sbernauer/breakwater/pull/124
@@ -49,6 +51,7 @@ All notable changes to this project will be documented in this file.
 [#132]: https://github.com/sbernauer/breakwater/pull/132
 [#133]: https://github.com/sbernauer/breakwater/pull/133
 [#134]: https://github.com/sbernauer/breakwater/pull/134
+[#136]: https://github.com/sbernauer/breakwater/pull/136
 
 ## [0.24.0] - 2026-12-29
 

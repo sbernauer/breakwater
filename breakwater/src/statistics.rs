@@ -1,9 +1,10 @@
 use std::{
     cmp::max,
     collections::{HashMap, hash_map::Entry},
-    fs::File,
-    io,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
     net::IpAddr,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use simple_moving_average::{SMA, SingleSumSMA};
 use tokio::{
     sync::{broadcast, mpsc},
+    task::{JoinHandle, spawn_blocking},
     time::interval,
 };
 use tracing::info;
@@ -102,14 +104,9 @@ pub struct Statistics {
 
 impl StatisticsInformationEvent {
     fn save_to_file(&self, file_name: &str) -> eyre::Result<()> {
-        // TODO Check if we can use tokio's File here. This needs some integration with serde_json though
-        // This operation is also called very infrequently
-        let file = File::create(file_name)
-            .with_context(|| format!("failed to create statistics save file at {file_name}"))?;
-        serde_json::to_writer(file, &self)
-            .with_context(|| format!("failed to write statistics to file at {file_name}"))?;
-
-        Ok(())
+        let json = serde_json::to_vec(self).context("failed to serialize statistics")?;
+        write_file(Path::new(file_name), &json)
+            .with_context(|| format!("failed to write statistics to file at {file_name}"))
     }
 
     /// Loads a save point from the given file.
@@ -138,6 +135,80 @@ impl StatisticsInformationEvent {
             It could totally be the case that it was written by an older version of breakwater and is therefore missing new required fields. \
             Please either delete the statistics file (in case you don't care about it) or manually migrate it to the new version."))
     }
+}
+
+/// Writes the file. If possible, the old content stays intact if we fail or get killed midway.
+fn write_file(path: &Path, content: &[u8]) -> io::Result<()> {
+    // Renaming would replace a symlink instead of the file it points to
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let mut tmp_path = path.clone().into_os_string();
+    tmp_path.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_path);
+
+    let result = create_replacement(&path, &tmp_path).and_then(|mut tmp_file| {
+        tmp_file.write_all(content)?;
+        // Without this, the file could be empty after a power loss
+        tmp_file.sync_all()?;
+        fs::rename(&tmp_path, &path)
+    });
+    let Err(err) = result else {
+        return Ok(());
+    };
+
+    let _ = fs::remove_file(&tmp_path);
+    match err.kind() {
+        // The file can't be replaced, e.g. because it is mounted into a container. We might still be
+        // able to write to it. Don't try that after other errors: If e.g. the disk is full or broken,
+        // it would destroy the old content.
+        io::ErrorKind::AlreadyExists
+        | io::ErrorKind::CrossesDevices
+        | io::ErrorKind::InvalidFilename
+        | io::ErrorKind::PermissionDenied
+        | io::ErrorKind::ReadOnlyFilesystem
+        | io::ErrorKind::ResourceBusy
+        | io::ErrorKind::Unsupported => fs::write(&path, content),
+        _ => Err(err),
+    }
+}
+
+/// Creates an empty file that can replace the existing file (if any). It has the same owner and
+/// permissions, but no ACLs or extended attributes. Fails if that's not possible.
+fn create_replacement(path: &Path, tmp_path: &Path) -> io::Result<File> {
+    if path.is_symlink() {
+        // The target doesn't exist, otherwise we would have got its path
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+
+    // Could be left over if we got killed
+    let _ = fs::remove_file(tmp_path);
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+
+    // Renaming would replace read-only files as well, so check that we are allowed to write to it
+    let existing = match OpenOptions::new().write(true).open(path) {
+        Ok(existing) => existing.metadata()?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return options.open(tmp_path),
+        Err(err) => return Err(err),
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        options.mode(existing.mode());
+    }
+    let tmp_file = options.open(tmp_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let new = tmp_file.metadata()?;
+        if (new.dev(), new.uid(), new.gid()) != (existing.dev(), existing.uid(), existing.gid()) {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+    }
+    // The umask might have removed some permissions
+    tmp_file.set_permissions(existing.permissions())?;
+
+    Ok(tmp_file)
 }
 
 impl Statistics {
@@ -181,6 +252,8 @@ impl Statistics {
             } => (interval(*interval_duration), Some(save_file.clone())),
         };
 
+        let mut save_task: Option<JoinHandle<()>> = None;
+
         // We don't want to save the stats immediately, so we need to tick once.
         stats_save.tick().await;
 
@@ -209,12 +282,22 @@ impl Statistics {
                 // Cancellation safety: This method is cancellation safe. If tick is used as the branch in a tokio::select!
                 // and another branch completes first, then no tick has been consumed.
                 _ = stats_save.tick() => {
-                    // Don't stop because of e.g. a full disk: All connections send us their statistics,
-                    // so they would fail as well.
+                    // Saving can take a while, e.g. on a busy disk. All connections send us their statistics, so
+                    // they would have to wait as well. Skip this save if the last one is still running.
                     if let Some(save_file) = &save_file
-                        && let Err(err) = statistics_information_event.save_to_file(save_file)
+                        && save_task.as_ref().is_none_or(JoinHandle::is_finished)
                     {
-                        tracing::error!(?err, "failed to save statistics, retrying at the next interval");
+                        let save_file = save_file.clone();
+                        let statistics = statistics_information_event.clone();
+                        save_task = Some(tokio::spawn(async move {
+                            // This panics if the OS can't start another thread, so don't call it outside of
+                            // this task
+                            let result = spawn_blocking(move || statistics.save_to_file(&save_file)).await;
+                            // Don't stop because of e.g. a full disk
+                            if let Err(err) = result.context("the save task failed").flatten() {
+                                tracing::error!(?err, "failed to save statistics, retrying at the next interval");
+                            }
+                        }));
                     }
                 },
             };
@@ -308,6 +391,156 @@ impl Statistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A directory that is removed at the end of the test, also if it fails
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(test: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("breakwater-{test}-{}", std::process::id()));
+            fs::create_dir(&path).expect("the temporary directory should be writable");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn save_point(bytes: u64) -> StatisticsInformationEvent {
+        StatisticsInformationEvent {
+            bytes,
+            ..Default::default()
+        }
+    }
+
+    fn load_bytes(save_file: &str) -> u64 {
+        StatisticsInformationEvent::load_from_file(save_file)
+            .expect("the save file should be readable")
+            .bytes
+    }
+
+    #[test]
+    fn save_does_not_touch_old_content() {
+        let dir = TestDir::new("old-content");
+        let save_file = dir.0.join("statistics.json").display().to_string();
+        let old = dir.0.join("old.json").display().to_string();
+        save_point(1)
+            .save_to_file(&save_file)
+            .expect("the directory should be writable");
+        fs::hard_link(&save_file, &old).expect("the directory should be writable");
+
+        save_point(2)
+            .save_to_file(&save_file)
+            .expect("the directory should be writable");
+
+        assert_eq!(load_bytes(&save_file), 2);
+        assert_eq!(load_bytes(&old), 1);
+    }
+
+    #[test]
+    fn save_does_not_replace_read_only_file() {
+        let dir = TestDir::new("read-only-file");
+        let path = dir.0.join("statistics.json");
+        let save_file = path.display().to_string();
+        save_point(1)
+            .save_to_file(&save_file)
+            .expect("the directory should be writable");
+        let writable = fs::metadata(&path)
+            .expect("the file should exist")
+            .permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only).expect("we own the file");
+        // Root can write to it anyway
+        let is_root = OpenOptions::new().write(true).open(&path).is_ok();
+
+        let result = save_point(2).save_to_file(&save_file);
+        // Windows can't remove read-only files
+        fs::set_permissions(&path, writable).expect("we own the file");
+
+        assert_eq!(result.is_ok(), is_root);
+        assert_eq!(load_bytes(&save_file), if is_root { 2 } else { 1 });
+    }
+
+    #[test]
+    fn saves_if_temporary_file_can_not_be_created() {
+        let dir = TestDir::new("blocked-temporary-file");
+        let save_file = dir.0.join("statistics.json").display().to_string();
+        // We can't remove a directory like a file
+        fs::create_dir(format!("{save_file}.tmp")).expect("the directory should be writable");
+
+        save_point(1)
+            .save_to_file(&save_file)
+            .expect("the save file is writable");
+
+        assert_eq!(load_bytes(&save_file), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_creates_target_of_symlink() {
+        let dir = TestDir::new("missing-target");
+        let target = dir.0.join("target.json");
+        let save_file = dir.0.join("statistics.json");
+        std::os::unix::fs::symlink(&target, &save_file).expect("the directory should be writable");
+
+        save_point(1)
+            .save_to_file(&save_file.display().to_string())
+            .expect("the directory should be writable");
+
+        assert!(save_file.is_symlink());
+        assert_eq!(load_bytes(&target.display().to_string()), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_to_file_that_can_not_be_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TestDir::new("read-only-directory");
+        let save_file = dir.0.join("statistics.json").display().to_string();
+        save_point(1)
+            .save_to_file(&save_file)
+            .expect("the directory should be writable");
+
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o555))
+            .expect("we own the directory");
+        let result = save_point(2).save_to_file(&save_file);
+        // Otherwise the directory can't be removed
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755))
+            .expect("we own the directory");
+
+        result.expect("the file itself is still writable");
+        assert_eq!(load_bytes(&save_file), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_symlink_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TestDir::new("symlink");
+        let target = dir.0.join("target.json");
+        let save_file = dir.0.join("statistics.json");
+        fs::write(&target, "").expect("the directory should be writable");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("we own the file");
+        symlink(&target, &save_file).expect("the directory should be writable");
+
+        save_point(1)
+            .save_to_file(&save_file.display().to_string())
+            .expect("the directory should be writable");
+
+        assert!(save_file.is_symlink());
+        assert_eq!(load_bytes(&target.display().to_string()), 1);
+        let permissions = fs::metadata(&target)
+            .expect("the file should still exist")
+            .permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o600);
+    }
 
     #[tokio::test]
     async fn keeps_running_if_saving_fails() {
